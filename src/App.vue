@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Copy,
   FolderOpen,
+  Headphones,
   ListTree,
   Pause,
   Play,
+  RotateCcw,
   ScrollText,
   SkipBack,
   SkipForward,
   Square,
-  Volume2,
 } from "lucide-vue-next";
 import WindowControls from "./components/WindowControls.vue";
 import type { TocItem } from "./reader";
@@ -38,6 +41,10 @@ import {
   toc,
   turnPage,
   viewRef,
+  goToSection,
+  hasNextSection,
+  hasPrevSection,
+  pagePair,
 } from "./useReader";
 
 const host = ref<HTMLElement | null>(null);
@@ -53,10 +60,14 @@ const {
   ttsCurrentText,
   ttsProgress,
   ttsRateOptions,
+  ttsReminder,
+  ttsReminderText,
   startSpeak,
   pauseSpeak,
   stopSpeak,
   speakFromBlock,
+  resumeSpeak,
+  speakFromPageStart,
   setTtsVoice,
   setTtsRate,
 } = useTts();
@@ -265,12 +276,29 @@ function itemLabel(item: TocItem) {
   return (item.label ?? "").trim() || "(无标题)";
 }
 
+const pageText = ref("");
+let pageTicker: ReturnType<typeof setInterval> | null = null;
+
+function syncPageText() {
+  if (!viewRef.value) {
+    pageText.value = "";
+    return;
+  }
+  const { page, pages } = pagePair();
+  pageText.value = pages > 0 ? `${page} / ${pages}` : "";
+}
+
+watch(viewRef, () => {
+  syncPageText();
+}, { immediate: true });
+
 onMounted(() => {
   window.addEventListener("keydown", handleKey);
   window.addEventListener("mousemove", onWindowMouseMove);
   window.addEventListener("mouseout", onWindowMouseOut);
   window.addEventListener("blur", onWindowBlur);
   watchReaderDocs();
+  pageTicker = setInterval(syncPageText, 400);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleKey);
@@ -283,6 +311,10 @@ onBeforeUnmount(() => {
   }
   unbindReaderEvents();
   if (hideTimer) clearTimeout(hideTimer);
+  if (pageTicker) {
+    clearInterval(pageTicker);
+    pageTicker = null;
+  }
   closeBook();
 });
 </script>
@@ -384,11 +416,40 @@ onBeforeUnmount(() => {
         <div ref="host" class="view-host" />
 
         <div v-if="viewRef" class="reader-footer">
+          <transition name="tts-slide">
+            <div v-if="ttsReminder" class="tts-reminder">
+              <span class="tts-reminder-text" :title="ttsReminderText">
+                {{ ttsSpeaking ? "朗读仍在继续，已记住朗读位置" : "已记住朗读位置" }}
+                <span v-if="ttsReminderText" class="tts-reminder-snippet">
+                  「{{ ttsReminderText }}」
+                </span>
+              </span>
+              <button
+                class="tb tb-back"
+                title="回到朗读位置"
+                aria-label="回到朗读位置"
+                @click="resumeSpeak"
+              >
+                <RotateCcw :size="15" />
+                <span class="tb-text">回到朗读位置</span>
+              </button>
+            </div>
+          </transition>
           <div class="footer-controls">
+            <button
+              class="tb"
+              title="上一章"
+              aria-label="上一章"
+              :disabled="!viewRef || !hasPrevSection()"
+              @click="goToSection(-1)"
+            >
+              <ChevronsLeft :size="16" />
+            </button>
             <button
               class="tb"
               title="上一页"
               aria-label="上一页"
+              :disabled="!viewRef"
               @click="turnPage(false)"
             >
               <ChevronLeft :size="16" />
@@ -401,14 +462,24 @@ onBeforeUnmount(() => {
               :value="Math.round(progress * 1000)"
               @input="onSeek"
             />
-            <span class="percent">{{ percentLabel || "0.0%" }}</span>
+            <span class="percent">{{ pageText || percentLabel || "0.0%" }}</span>
             <button
               class="tb"
               title="下一页"
               aria-label="下一页"
+              :disabled="!viewRef"
               @click="turnPage(true)"
             >
               <ChevronRight :size="16" />
+            </button>
+            <button
+              class="tb"
+              title="下一章"
+              aria-label="下一章"
+              :disabled="!viewRef || !hasNextSection()"
+              @click="goToSection(1)"
+            >
+              <ChevronsRight :size="16" />
             </button>
             <span class="footer-sep" />
             <button
@@ -418,7 +489,7 @@ onBeforeUnmount(() => {
               :aria-label="ttsSpeaking ? '暂停朗读' : '开始朗读'"
               @click="onTtsToggle"
             >
-              <Volume2 :size="16" />
+              <Headphones :size="16" />
             </button>
           </div>
           <transition name="tts-slide">
@@ -455,6 +526,16 @@ onBeforeUnmount(() => {
                 @click="speakFromBlock(1)"
               >
                 <SkipForward :size="16" />
+              </button>
+              <button
+                class="tb"
+                :class="{ active: ttsReminder }"
+                title="从本页起点朗读"
+                aria-label="从本页起点朗读"
+                @click="speakFromPageStart"
+              >
+                <Headphones :size="16" />
+                <span class="tb-text">本页起点</span>
               </button>
               <span class="footer-sep" />
               <label class="tts-label">
@@ -779,11 +860,12 @@ onBeforeUnmount(() => {
 }
 .percent {
   flex: 0 0 auto;
-  min-width: 44px;
+  min-width: 66px;
   font-size: 12px;
   color: #555;
-  text-align: right;
+  text-align: center;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .progress {
   display: block;
@@ -816,6 +898,44 @@ onBeforeUnmount(() => {
   height: 18px;
   background: #e2e0d8;
   margin: 0 4px;
+}
+.tts-reminder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid #cfe0d0;
+  border-radius: 8px;
+  background: #edf6ee;
+  margin-bottom: 4px;
+}
+.tts-reminder-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #3a6b46;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tts-reminder-snippet {
+  color: #5a7a62;
+}
+.tb-back {
+  width: auto;
+  gap: 4px;
+  padding: 0 8px;
+  border-color: #bfd8c1;
+  background: #fff;
+  color: #2f7a3f;
+  white-space: nowrap;
+}
+.tb-back:hover:not(:disabled) {
+  background: #e2f1e3;
+}
+.tb-text {
+  font-size: 12px;
+  line-height: 1;
 }
 .tts-panel {
   display: flex;

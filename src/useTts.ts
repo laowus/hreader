@@ -5,13 +5,18 @@ import {
   adjacentBlock,
   atBookEnd,
   cancelFollow,
+  currentBlockInfo,
   currentPageIndex,
   followSentence,
+  goToBlock,
   highlightSentence,
   onPageChange,
-  pageSentenceChunks,
+  pageStartChunk,
+  chunksFrom,
+  docOrderBlocks,
   totalPages,
   turnPage,
+  type BlockLocation,
 } from "./useReader";
 
 export interface TtsVoice {
@@ -57,6 +62,8 @@ export const ttsSpeaking = ref(false);
 export const ttsError = ref("");
 export const ttsCurrentText = ref("");
 export const ttsProgress = ref({ done: 0, total: 0 });
+export const ttsReminder = ref<BlockLocation | null>(null);
+export const ttsReminderText = ref("");
 
 interface Chunk {
   block: Element;
@@ -74,6 +81,8 @@ let pendingAudio: { id: string; url: string } | null = null;
 let unlisten: UnlistenFn | null = null;
 let wantMore = true;
 let speakingBlock: Element | null = null;
+let speakingSentIndex = 0;
+let followPaused = false;
 let spokenCursor = new WeakMap<Element, number>();
 
 type UnlistenFn = () => void;
@@ -108,8 +117,13 @@ async function markChunk(chunk: Chunk | null, gen: number) {
   if (!chunk) return;
   if (gen !== runGen) return;
   if (speakingBlock !== chunk.block) speakingBlock = chunk.block;
+  speakingSentIndex = chunk.sentIndex;
   highlightSentence(chunk.block, chunk.sentIndex);
   ttsCurrentText.value = chunk.text;
+  if (followPaused) {
+    if (chunk.block.isConnected) rememberPosition();
+    return;
+  }
   await followSentence(chunk.block, chunk.sentIndex);
 }
 
@@ -144,7 +158,12 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
 
 async function refillFromPage(): Promise<boolean> {
   const takeFresh = () => {
-    const raw = pageSentenceChunks();
+    const anchor = speakingBlock ?? queue[0]?.block ?? null;
+    if (!anchor || !anchor.isConnected) return [];
+    const anchorSent = speakingBlock
+      ? speakingSentIndex + 1
+      : (spokenCursor.get(anchor) ?? 0) + 1;
+    const raw = chunksFrom(anchor, anchorSent);
     return raw.filter((c) => {
       const spoken = spokenCursor.get(c.block);
       return spoken === undefined || c.sentIndex > spoken;
@@ -164,7 +183,7 @@ async function refillFromPage(): Promise<boolean> {
     ttsProgress.value.total += first.length;
     return true;
   }
-  if (!ttsSpeaking.value || !wantMore || atBookEnd()) return false;
+  if (!ttsSpeaking.value || !wantMore || followPaused || atBookEnd()) return false;
   const before = currentPageIndex();
   await turnPage(true, true);
   await delay(360);
@@ -232,51 +251,114 @@ function playNext() {
   requestNext();
 }
 
-export function recallToCurrentPage() {
-  if (!ttsSpeaking.value || !wantMore) return;
-  cancelFollow();
-  runGen += 1;
-  queue = [];
-  spokenCursor = new WeakMap();
-  speakingBlock = null;
-  releasePending();
-  activeId = null;
-  if (audio) audio.pause();
-  invoke("tts_cancel").catch(() => {});
-  ttsProgress.value = { done: 0, total: 0 };
-  ttsError.value = "";
-  if (recallTimer) clearTimeout(recallTimer);
-  recallTimer = setTimeout(() => {
-    recallTimer = null;
-    void requestNext();
-  }, 320);
+function rememberPosition() {
+  const block = speakingBlock ?? (queue[0]?.block ?? null);
+  if (!block || !block.isConnected) return;
+  const info = currentBlockInfo(block);
+  if (!info) return;
+  ttsReminder.value = {
+    section: info.section,
+    index: info.index,
+    text: blockText(block),
+    sentIndex: speakingSentIndex,
+  };
+  ttsReminderText.value = ttsCurrentText.value;
 }
 
-export async function startSpeak() {
-  if (ttsSpeaking.value) return;
-  if (pendingAudio) {
-    wantMore = true;
-    ttsSpeaking.value = true;
-    audio?.play().catch(() => {});
+export function clearReminder() {
+  ttsReminder.value = null;
+  ttsReminderText.value = "";
+}
+
+export function handleManualPageChange() {
+  if (!ttsSpeaking.value || !wantMore) return;
+  rememberPosition();
+  followPaused = true;
+  cancelFollow();
+}
+
+export async function resumeSpeak() {
+  const loc = ttsReminder.value;
+  const text = loc?.text ?? "";
+  clearReminder();
+  followPaused = false;
+  if (ttsSpeaking.value && wantMore) {
+    if (speakingBlock && speakingBlock.isConnected) {
+      await followSentence(speakingBlock, speakingSentIndex);
+    } else if (loc) {
+      await goToBlock(loc);
+    }
     return;
   }
-  ttsError.value = "";
-  wantMore = true;
+  await speakFromLocation(loc, text);
+}
+
+async function speakFromLocation(loc: BlockLocation | null, text: string) {
+  if (recallTimer) {
+    clearTimeout(recallTimer);
+    recallTimer = null;
+  }
+  wantMore = false;
+  ttsSpeaking.value = false;
   runGen += 1;
+  activeId = null;
   queue = [];
-  spokenCursor = new WeakMap();
-  if (!activeId) ttsProgress.value = { done: 0, total: 0 };
+  releasePending();
+  if (audio) audio.pause();
+  invoke("tts_cancel").catch(() => {});
+  followPaused = false;
+  let block: Element | null = null;
+  let startSent = 0;
+  if (loc) {
+    block = await goToBlock(loc);
+    startSent = loc.sentIndex ?? 0;
+  } else {
+    const first = pageStartChunk();
+    if (first) {
+      block = first.block;
+      startSent = first.sentIndex;
+    }
+  }
+  await delay(280);
+  if (!block || !block.isConnected) {
+    const first = pageStartChunk();
+    block = first?.block ?? adjacentBlock(null, 1);
+    startSent = first?.sentIndex ?? 0;
+  }
+  if (!block) return;
+  await followSentence(block, startSent);
+  speakingBlock = block;
+  speakingSentIndex = startSent;
+  spokenCursor.set(block, startSent - 1);
+  ttsProgress.value = { done: 0, total: 0 };
+  ttsError.value = "";
+  ttsCurrentText.value = text || blockText(block);
+  wantMore = true;
+  ttsSpeaking.value = true;
   if (!unlisten) {
     unlisten = await listen<{ id?: string; audio?: string; error?: string; skipped?: boolean }>(
       "tts://result",
       (e) => void onResult(e.payload),
     );
   }
-  ttsSpeaking.value = true;
   await requestNext();
 }
 
+export function speakFromPageStart() {
+  if (ttsSpeaking.value) return;
+  clearReminder();
+  void speakFromLocation(null, "");
+}
+
+export async function startSpeak() {
+  if (ttsSpeaking.value) return;
+  clearReminder();
+  await speakFromLocation(null, "");
+}
+
 export function pauseSpeak() {
+  clearReminder();
+  followPaused = false;
   runGen += 1;
   if (recallTimer) {
     clearTimeout(recallTimer);
@@ -290,8 +372,27 @@ export function pauseSpeak() {
 }
 
 export async function speakFromBlock(delta: 1 | -1) {
-  const block = adjacentBlock(currentBlock(), delta);
+  const from = currentBlock();
+  const block = adjacentBlock(from, delta);
   if (!block) return;
+  const order = docOrderBlocks();
+  const fromIdx = order.indexOf(from as Element);
+  const toIdx = order.indexOf(block);
+  if (fromIdx >= 0 && toIdx >= 0) {
+    if (delta > 0) {
+      for (let i = fromIdx; i < toIdx; i += 1) spokenCursor.set(order[i], 9999);
+      queue = queue.filter((c) => (spokenCursor.get(c.block) ?? 0) < 9999);
+    } else {
+      const cur = spokenCursor.get(block) ?? -1;
+      if (cur >= 9999) spokenCursor.set(block, -1);
+      for (let i = toIdx + 1; i < order.length; i += 1) {
+        const skip = spokenCursor.get(order[i]);
+        if (skip !== undefined && skip >= 9999) spokenCursor.set(order[i], -1);
+      }
+    }
+  }
+  clearReminder();
+  followPaused = false;
   wantMore = false;
   ttsSpeaking.value = false;
   runGen += 1;
@@ -306,6 +407,7 @@ export async function speakFromBlock(delta: 1 | -1) {
   invoke("tts_cancel").catch(() => {});
   await followSentence(block, 0);
   speakingBlock = block;
+  speakingSentIndex = 0;
   spokenCursor.set(block, -1);
   ttsProgress.value = { done: 0, total: 0 };
   ttsError.value = "";
@@ -335,6 +437,8 @@ function blockText(block: Element): string {
 }
 
 export function stopSpeak() {
+  clearReminder();
+  followPaused = false;
   runGen += 1;
   if (recallTimer) {
     clearTimeout(recallTimer);
@@ -361,8 +465,18 @@ export function setTtsVoice(v: string) {
   ttsVoice.value = v;
   localStorage.setItem("hreader:tts-voice", v);
   if (ttsSpeaking.value) {
+    const block = speakingBlock;
+    if (block && block.isConnected) {
+      const info = currentBlockInfo(block);
+      if (info) {
+        const loc = { section: info.section, index: info.index, text: blockText(block) };
+        const text = ttsCurrentText.value;
+        followPaused = false;
+        void speakFromLocation(loc, text);
+        return;
+      }
+    }
     pauseSpeak();
-    void startSpeak();
   }
 }
 
@@ -370,8 +484,18 @@ export function setTtsRate(r: string) {
   ttsRate.value = r;
   localStorage.setItem("hreader:tts-rate", r);
   if (ttsSpeaking.value) {
+    const block = speakingBlock;
+    if (block && block.isConnected) {
+      const info = currentBlockInfo(block);
+      if (info) {
+        const loc = { section: info.section, index: info.index, text: blockText(block) };
+        const text = ttsCurrentText.value;
+        followPaused = false;
+        void speakFromLocation(loc, text);
+        return;
+      }
+    }
     pauseSpeak();
-    void startSpeak();
   }
 }
 
@@ -379,8 +503,9 @@ export function useTts() {
   const offPageChange = onPageChange((page, programmatic) => {
     if (!ttsSpeaking.value || !wantMore) return;
     if (programmatic) return;
-    console.debug("[tts] manual page change", page);
-    recallToCurrentPage();
+    if (followPaused) return;
+    console.debug("[tts] manual page change, remember and pause follow", page);
+    handleManualPageChange();
   });
   onBeforeUnmount(() => {
     offPageChange();
@@ -397,11 +522,14 @@ export function useTts() {
     ttsCurrentText,
     ttsProgress,
     ttsRateOptions,
+    ttsReminder,
+    ttsReminderText,
     startSpeak,
     pauseSpeak,
     stopSpeak,
     speakFromBlock,
-    recallToCurrentPage,
+    resumeSpeak,
+    speakFromPageStart,
     setTtsVoice,
     setTtsRate,
   };

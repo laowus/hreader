@@ -9,6 +9,7 @@ import {
   openEpubInTauri,
   readerCssFor,
   readCfiFromDocument,
+  rendererDirection,
   rendererDocuments,
   scrollRendererTo,
   setRendererCss,
@@ -278,6 +279,14 @@ const panState = { active: false, x: 0, y: 0, moved: 0 };
 
 function onPanMove(e: MouseEvent) {
   if (!panState.active) return;
+  if (!(e.buttons & 1)) {
+    onPanEnd();
+    return;
+  }
+  if (e.button !== 0 && e.buttons !== 1) {
+    onPanEnd();
+    return;
+  }
   const dx = e.clientX - panState.x;
   const dy = e.clientY - panState.y;
   const delta = Math.abs(dy) > Math.abs(dx) ? dy : dx;
@@ -297,7 +306,9 @@ function onPanEnd() {
 
 function onPanStart(e: MouseEvent) {
   if (e.button !== 0) return;
-  const doc = (e.target as Element | null)?.ownerDocument ?? document;
+  const target = e.target as Element | null;
+  if (target?.closest?.("a, button, input, textarea, select, [contenteditable]")) return;
+  const doc = target?.ownerDocument ?? document;
   const sel = doc.defaultView?.getSelection?.();
   if (sel && !sel.isCollapsed) return;
   panState.active = true;
@@ -372,8 +383,77 @@ export function atBookEnd(): boolean {
   return Boolean(r?.atEnd);
 }
 
+export async function goToBlock(loc: BlockLocation): Promise<Element | null> {
+  const view = viewRef.value;
+  if (!view) return null;
+  const index = loc.section >= 0 ? loc.section : 0;
+  const anchor = (doc: Document) => {
+    const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR));
+    if (!list.length) return doc.body;
+    const nonEmpty = list.filter((b) => (b.textContent ?? "").replace(/\s+/g, " ").trim());
+    return nonEmpty[Math.min(loc.index, nonEmpty.length - 1)] ?? doc.body;
+  };
+  const current = sectionIndexOf(rendererDocuments()[0]);
+  if (index === current) {
+    const blocks = collectPageBlocks().filter((p) => p.section === index);
+    const target = blocks[Math.min(loc.index, blocks.length - 1)]?.block;
+    if (!target) return null;
+    programmaticTurns += 1;
+    try {
+      await followSentence(target, loc.sentIndex ?? 0);
+    } finally {
+      setTimeout(() => {
+        programmaticTurns = Math.max(0, programmaticTurns - 1);
+      }, 500);
+    }
+    return target;
+  }
+  try {
+    await view.renderer?.goTo?.({ index, anchor });
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function goToHref(href: string) {
   await viewRef.value?.goTo(href);
+}
+
+export function currentSectionIndex(): number {
+  const doc = rendererDocuments()[0];
+  return doc ? sectionIndexOf(doc) : -1;
+}
+
+export function sectionCount(): number {
+  const book = viewRef.value?.book as unknown as { sections?: unknown[] } | undefined;
+  return book?.sections?.length ?? 0;
+}
+
+export function hasPrevSection(): boolean {
+  return currentSectionIndex() > 0;
+}
+
+export function hasNextSection(): boolean {
+  const idx = currentSectionIndex();
+  const count = sectionCount();
+  return idx >= 0 && count > 0 && idx < count - 1;
+}
+
+export async function goToSection(delta: 1 | -1) {
+  const view = viewRef.value;
+  if (!view) return;
+  const idx = currentSectionIndex();
+  const count = sectionCount();
+  if (idx < 0 || count <= 0) return;
+  const target = idx + delta;
+  if (target < 0 || target >= count) return;
+  await view.renderer?.goTo?.({ index: target });
+}
+
+export function pagePair(): { page: number; pages: number } {
+  const r = getRendererView() as unknown as { page?: number; pages?: number } | null;
+  return { page: (r?.page ?? 0) + 1, pages: r?.pages ?? 0 };
 }
 
 export async function goToFraction(fraction: number) {
@@ -407,20 +487,52 @@ export interface SentenceChunk {
   text: string;
 }
 
+export interface PageBlock {
+  block: Element;
+  section: number;
+  index: number;
+}
+
+export interface BlockLocation {
+  section: number;
+  index: number;
+  text: string;
+  sentIndex?: number;
+}
+
 let chunkCache: { block: Element; count: number; picked: number[] }[] = [];
 
 function collectBlocks(): Element[] {
-  const docs = rendererDocuments();
-  const out: Element[] = [];
-  for (const doc of docs) {
+  return collectPageBlocks().map((p) => p.block);
+}
+
+function collectPageBlocks(): PageBlock[] {
+  const contents = rendererDocuments();
+  const out: PageBlock[] = [];
+  for (const doc of contents) {
+    const section = sectionIndexOf(doc);
     const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR));
     if (!list.length) list.push(doc.body);
+    let index = 0;
     for (const block of list) {
       const raw = (block.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (raw) out.push(block);
+      if (raw) out.push({ block, section, index: index++ });
     }
   }
   return out;
+}
+
+function sectionIndexOf(doc: Document): number {
+  const contents = (viewRef.value?.renderer as unknown as {
+    getContents?: () => { index: number; doc: Document }[];
+  })?.getContents?.();
+  const found = contents?.find((c) => c.doc === doc);
+  return found?.index ?? -1;
+}
+
+export function currentBlockInfo(block: Element | null): PageBlock | null {
+  if (!block || !block.isConnected) return null;
+  return collectPageBlocks().find((p) => p.block === block) ?? null;
 }
 
 function locateSentence(block: Element, sentence: string): Range | null {
@@ -469,6 +581,10 @@ function locateSentence(block: Element, sentence: string): Range | null {
   }
 }
 
+export function docOrderBlocks(): Element[] {
+  return collectBlocks();
+}
+
 export function adjacentBlock(from: Element | null, delta: 1 | -1): Element | null {
   const blocks = collectBlocks();
   if (!blocks.length) return null;
@@ -490,14 +606,26 @@ export function adjacentBlock(from: Element | null, delta: 1 | -1): Element | nu
       return above[above.length - 1] ?? blocks[0];
     }
     const size = r0?.size ?? 0;
-    if (size > 0) {
-      const visible = blocks.filter((b) => {
+    const width = size > 0 ? size : (window.innerWidth || document.documentElement.clientWidth);
+    const visible = blocks.filter((b) => {
+      const rr = b.getBoundingClientRect();
+      return rr.width > 0 && rr.right > 0 && rr.left < width;
+    });
+    if (visible.length) return delta > 0 ? visible[0] : visible[visible.length - 1];
+    const onScreen = blocks
+      .filter((b) => {
         const rr = b.getBoundingClientRect();
-        return rr.width > 0 && rr.right > 0 && rr.left < size;
+        return rr.width > 0 && rr.bottom > 0 && rr.right > 0;
+      })
+      .sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return ra.left - rb.left || ra.top - rb.top;
       });
-      if (visible.length) return delta > 0 ? visible[0] : visible[visible.length - 1];
+    if (onScreen.length) {
+      return delta > 0 ? onScreen[0] : onScreen[onScreen.length - 1];
     }
-    return blocks[0];
+    return delta > 0 ? blocks[0] : blocks[blocks.length - 1];
   }
   const r = current.getBoundingClientRect();
   if (delta > 0) {
@@ -507,30 +635,97 @@ export function adjacentBlock(from: Element | null, delta: 1 | -1): Element | nu
   return before[before.length - 1] ?? null;
 }
 
+interface PageFrame {
+  scrolled: boolean;
+  vertical: boolean;
+  lo: number;
+  hi: number;
+  axis: (rr: { left: number; right: number; top: number; bottom: number }) => {
+    a: number;
+    b: number;
+  };
+  inPage: (rr: { left: number; right: number; top: number; bottom: number; width: number }) => boolean;
+}
+
+function pageFrame(): PageFrame {
+  const r = getRendererView();
+  const scrolled = r?.scrolled ?? false;
+  const size = r?.size ?? 0;
+  const start = r?.start ?? 0;
+  const end = r?.end ?? start + size;
+  const pages = r?.pages ?? 0;
+  const counted = Math.round(size * Math.max(1, pages));
+  let vertical = false;
+  let rtl = false;
+  try {
+    const dir = rendererDirection();
+    vertical = dir.vertical;
+    rtl = dir.rtl;
+  } catch {
+    /* ignore */
+  }
+  type RR = { left: number; right: number; top: number; bottom: number };
+  const map: (rr: RR) => { a: number; b: number } = scrolled
+    ? vertical
+      ? (rr) => ({ a: counted - rr.right, b: counted - rr.left })
+      : (rr) => ({ a: rr.top, b: rr.bottom })
+    : vertical
+      ? (rr) => ({ a: rr.top, b: rr.bottom })
+      : rtl
+        ? (rr) => ({ a: counted - rr.right, b: counted - rr.left })
+        : (rr) => ({ a: rr.left, b: rr.right });
+  const lo = scrolled ? start : start - size;
+  const hi = scrolled ? end : start;
+  const inPage = (rr: RR & { width: number }) => {
+    if (rr.width <= 0) return false;
+    const { a, b } = map(rr);
+    return b > lo && a < hi;
+  };
+  return { scrolled, vertical, lo, hi, axis: map, inPage };
+}
+
+function viewportFrame(): PageFrame {
+  const f: PageFrame = {
+    scrolled: true,
+    vertical: true,
+    lo: 0,
+    hi: window.innerHeight || document.documentElement.clientHeight,
+    axis: (rr) => ({ a: rr.top, b: rr.bottom }),
+    inPage: () => false,
+  };
+  f.inPage = (rr) => rr.width > 0 && rr.bottom > f.lo && rr.top < f.hi;
+  return f;
+}
+
 export function pageSentenceChunks(): SentenceChunk[] {
   const blocks = collectBlocks();
   const r = getRendererView();
   const chunks: SentenceChunk[] = [];
   chunkCache = [];
+  let frame = pageFrame();
   const scrolled = r?.scrolled ?? false;
-  const size = (r as unknown as { viewSize?: number })?.viewSize || r?.size || 0;
-  const scroll = r?.start ?? 0;
-  const viewStart = 0;
-  const viewEnd = size || Number.POSITIVE_INFINITY;
   if (blocks.length) {
     const first = blocks[0].getBoundingClientRect();
     const last = blocks[blocks.length - 1].getBoundingClientRect();
     console.debug("[tts] page", {
-      size,
-      scroll,
       scrolled,
-      viewStart,
-      viewEnd,
+      lo: Math.round(frame.lo),
+      hi: Math.round(frame.hi),
+      vertical: frame.vertical,
       blocks: blocks.length,
       firstLeft: Math.round(first.left),
+      firstTop: Math.round(first.top),
+      firstBottom: Math.round(first.bottom),
       lastLeft: Math.round(last.left),
-      rootLeft: Math.round(blocks[0].ownerDocument.documentElement.getBoundingClientRect().left),
+      lastTop: Math.round(last.top),
+      lastBottom: Math.round(last.bottom),
     });
+    const inF = blocks.filter((b) => {
+      const rr = b.getBoundingClientRect();
+      return rr.width > 0 && rr.height > 0 && frame.inPage(rr);
+    }).length;
+    if (!inF) frame = viewportFrame();
+    console.debug("[tts] frame", { inFrame: inF, fallback: !inF, lo: Math.round(frame.lo), hi: Math.round(frame.hi) });
   }
   for (const block of blocks) {
     const text = (block.textContent ?? "").replace(/\s+/g, " ").trim();
@@ -538,17 +733,12 @@ export function pageSentenceChunks(): SentenceChunk[] {
     const rect = block.getBoundingClientRect();
     const picked: number[] = [];
     sentences.forEach((sentence, i) => {
-      if (scrolled) {
-        chunks.push({ block, sentIndex: i, text: sentence });
-        picked.push(i);
-        return;
-      }
       const range = locateSentence(block, sentence);
-      const rects = range ? Array.from(range.getClientRects()) : [];
-      const visible = rects.some(
-        (rr) => rr.width > 0 && rr.left < viewEnd && rr.right > viewStart,
-      );
-      if (visible || (!rects.length && rect.left < viewEnd && rect.right > viewStart)) {
+      const rects = range ? Array.from(range.getClientRects()).filter((rr) => rr.width > 0) : [];
+      let visible: boolean;
+      if (rects.length) visible = rects.some(frame.inPage);
+      else visible = frame.inPage(rect);
+      if (visible) {
         chunks.push({ block, sentIndex: i, text: sentence });
         picked.push(i);
       }
@@ -558,8 +748,72 @@ export function pageSentenceChunks(): SentenceChunk[] {
   return chunks;
 }
 
+export function pageStartChunk(): SentenceChunk | null {
+  const blocks = collectBlocks();
+  if (!blocks.length) return null;
+  const r = getRendererView();
+  let frame = pageFrame();
+  const scrolled = r?.scrolled ?? false;
+  const inF = blocks.filter((b) => {
+    const rr = b.getBoundingClientRect();
+    return rr.width > 0 && rr.height > 0 && frame.inPage(rr);
+  }).length;
+  if (!inF) frame = viewportFrame();
+  const useAxis = frame.axis;
+  let candidate: { block: Element; score: number } | null = null;
+  for (const block of blocks) {
+    const rr = block.getBoundingClientRect();
+    if (rr.width <= 0 || rr.height <= 0) continue;
+    if (!frame.inPage(rr)) continue;
+    const score = useAxis(rr).a;
+    if (!candidate || score < candidate.score) candidate = { block, score };
+  }
+  console.debug("[tts] start", {
+    scrolled,
+    found: Boolean(candidate),
+    inFrame: inF,
+    score: candidate ? Math.round(candidate.score) : null,
+  });
+  if (!candidate) return null;
+  const text = (candidate.block.textContent ?? "").replace(/\s+/g, " ").trim();
+  const sentences = splitSentences(text);
+  if (!sentences.length) return { block: candidate.block, sentIndex: 0, text: "" };
+  for (let i = 0; i < sentences.length; i += 1) {
+    const range = locateSentence(candidate.block, sentences[i]);
+    const rects = range ? Array.from(range.getClientRects()).filter((rr) => rr.width > 0) : [];
+    if (rects.length) {
+      if (rects.some(frame.inPage)) return { block: candidate.block, sentIndex: i, text: sentences[i] };
+    } else {
+      return { block: candidate.block, sentIndex: i, text: sentences[i] };
+    }
+  }
+  return { block: candidate.block, sentIndex: 0, text: sentences[0] };
+}
+
 export function collectPageText(): string[] {
   return pageSentenceChunks().map((c) => c.text);
+}
+
+export function sentenceCountOf(block: Element): number {
+  const text = (block.textContent ?? "").replace(/\s+/g, " ").trim();
+  return splitSentences(text).length;
+}
+
+export function chunksFrom(block: Element, sentIndex: number, limit = 24): SentenceChunk[] {
+  const blocks = collectBlocks();
+  const start = blocks.indexOf(block);
+  if (start < 0) return [];
+  const out: SentenceChunk[] = [];
+  for (let b = start; b < blocks.length && out.length < limit; b += 1) {
+    const item = blocks[b];
+    const text = (item.textContent ?? "").replace(/\s+/g, " ").trim();
+    const sentences = splitSentences(text);
+    const from = b === start ? sentIndex : 0;
+    for (let i = from; i < sentences.length && out.length < limit; i += 1) {
+      out.push({ block: item, sentIndex: i, text: sentences[i] });
+    }
+  }
+  return out;
 }
 
 function sentenceOf(block: Element, sentIndex: number): string | null {

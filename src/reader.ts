@@ -100,6 +100,8 @@ export function destroyView(view: HTMLElement | null) {
 interface RendererLike {
   scrolled?: boolean;
   size?: number;
+  pages?: number;
+  page?: number;
   viewSize?: number;
   start?: number;
   end?: number;
@@ -171,6 +173,25 @@ export function rendererSize(): { size: number; viewSize: number; start: number;
     start: r?.start ?? 0,
     end: r?.end ?? 0,
   };
+}
+
+export function rendererDirection(): { vertical: boolean; rtl: boolean } {
+  let vertical = false;
+  let rtl = false;
+  for (const doc of rendererDocuments()) {
+    try {
+      const win = doc.defaultView;
+      const body = doc.body;
+      if (!win || !body) continue;
+      const cs = win.getComputedStyle(body);
+      if (cs.writingMode.startsWith("vertical")) vertical = true;
+      if (body.dir === "rtl" || cs.direction === "rtl" || doc.documentElement?.dir === "rtl")
+        rtl = true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return { vertical, rtl };
 }
 
 export function scrollRendererBy(delta: number) {

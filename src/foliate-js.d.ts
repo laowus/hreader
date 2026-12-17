@@ -37,6 +37,8 @@ declare module "foliate-js/view.js" {
     next(distance?: number): Promise<void>;
     prev(distance?: number): Promise<void>;
     getContents(): { doc: Document; index: number }[];
+    goTo?(target: { index: number; anchor?: (doc: Document) => unknown }): Promise<void>;
+    scrollToAnchor?(anchor: unknown, select?: boolean): Promise<void>;
   }
 
   export class View extends HTMLElement {
