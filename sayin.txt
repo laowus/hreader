@@ -1,0 +1,1 @@
+﻿{"type":"speak","id":"t1","text":"你好，这是一次朗读测试。","voice":"zh-CN-YunxiNeural","rate":"+0%","pitch":"+0Hz"}

@@ -1,0 +1,186 @@
+import "foliate-js/view.js";
+import * as CFI from "foliate-js/epubcfi.js";
+import { open } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+
+export interface TocItem {
+  label?: string;
+  href?: string;
+  subitems?: TocItem[];
+}
+
+export async function chooseEpubFile(defaultPath?: string): Promise<string | null> {
+  const result = await open({
+    multiple: false,
+    directory: false,
+    defaultPath,
+    filters: [{ name: "EPUB", extensions: ["epub"] }],
+  });
+  return typeof result === "string" ? result : null;
+}
+
+export async function openEpubInTauri(path: string): Promise<File> {
+  const name = await invoke<string>("open_epub", { path });
+  const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file");
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  return new File([bytes as BlobPart], name, { type: "application/epub+zip" });
+}
+
+export function formatLanguageMap(x?: string | Record<string, string>): string {
+  if (!x) return "";
+  if (typeof x === "string") return x;
+  const keys = Object.keys(x);
+  return keys.length ? x[keys[0]] : "";
+}
+
+export function readCfiFromDocument(doc: Document): string | null {
+  const sel = doc.defaultView?.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  try {
+    return CFI.fromRange(sel.getRangeAt(0));
+  } catch {
+    return null;
+  }
+}
+
+export const readerCss = `
+  @namespace epub "http://www.idpf.org/2007/ops";
+  html { color-scheme: light; }
+  html, body { scrollbar-width: thin; }
+  body { background: #fbfaf6; color: #2b2b2b; }
+  p, li, blockquote, dd {
+    line-height: 1.7;
+    text-align: justify;
+    -webkit-hyphens: auto;
+    hyphens: auto;
+    widows: 2;
+  }
+  pre { white-space: pre-wrap !important; }
+  a:link { color: #1e6bb8; }
+  img { max-width: 100%; }
+  aside[epub|type~="footnote"], aside[epub|type~="endnote"],
+  aside[epub|type~="note"], aside[epub|type~="rearnote"] { display: none; }
+  [data-hreader-hl] { border-radius: 2px; }
+  [data-hreader-hl] { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+  [data-hreader-hl="past"] { background: rgba(120, 176, 255, 0.2); }
+  [data-hreader-hl="next"] { background: rgba(120, 176, 255, 0.3); }
+  [data-hreader-hl="now"] { background: rgba(52, 136, 245, 0.35); box-shadow: 0 0 0 2px rgba(52, 136, 245, 0.25); }
+`;
+
+export function readerCssFor(scrolled: boolean): string {
+  if (!scrolled) return readerCss;
+  return `${readerCss}\n  html, body { scrollbar-width: none !important; }\n  ::-webkit-scrollbar { width: 0 !important; height: 0 !important; }`;
+}
+
+const SCROLLBAR_CLIP_CSS = `
+  #top, #container { scrollbar-width: none !important; -ms-overflow-style: none !important; }
+  #top::-webkit-scrollbar, #container::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }
+`;
+
+export function clipRendererScrollbars(el: HTMLElement | null | undefined) {
+  if (!el) return;
+  const root = (el as HTMLElement & { shadowRoot?: ShadowRoot | null }).shadowRoot;
+  if (!root || root.querySelector("style[data-hreader-scrollbar]")) return;
+  const style = document.createElement("style");
+  style.setAttribute("data-hreader-scrollbar", "");
+  style.textContent = SCROLLBAR_CLIP_CSS;
+  root.appendChild(style);
+}
+
+export function destroyView(view: HTMLElement | null) {
+  if (!view) return;
+  try {
+    (view as unknown as { close?: () => void }).close?.();
+  } catch {
+    /* ignore */
+  }
+  view.remove();
+}
+
+interface RendererLike {
+  scrolled?: boolean;
+  size?: number;
+  viewSize?: number;
+  start?: number;
+  end?: number;
+  atEnd?: boolean;
+  containerPosition?: number;
+  lastCss?: string;
+  setStyles?: (styles: string) => void;
+  getContents?: () => { doc: Document }[];
+  snap?: (vx: number, vy: number) => Promise<void> | void;
+  scrollToAnchor?: (anchor: Element, select?: boolean) => Promise<void>;
+}
+
+let viewProvider: () => HTMLElement | null = () => null;
+const lastCssByView = new WeakMap<HTMLElement, string>();
+
+export function setRendererViewProvider(fn: () => HTMLElement | null) {
+  viewProvider = fn;
+}
+
+function currentView(): HTMLElement | null {
+  const view = viewProvider();
+  return view ?? null;
+}
+
+export function getRendererView(): RendererLike | null {
+  const view = currentView();
+  if (!view) return null;
+  const renderer = (view as unknown as { renderer?: RendererLike }).renderer;
+  if (renderer && typeof renderer.setStyles === "function") return renderer;
+  for (const el of view.querySelectorAll("*")) {
+    const candidate = el as unknown as RendererLike;
+    if (typeof candidate.setStyles === "function" && typeof candidate.getContents === "function")
+      return candidate;
+  }
+  return null;
+}
+
+export function rendererDocuments(): Document[] {
+  const renderer = getRendererView();
+  if (!renderer) return [];
+  for (const { doc } of renderer.getContents?.() ?? []) {
+    if (doc?.body) return [doc];
+  }
+  const out: Document[] = [];
+  const frames = currentView()?.querySelectorAll("iframe") ?? [];
+  frames.forEach((f) => {
+    try {
+      if (f.contentDocument?.body) out.push(f.contentDocument);
+    } catch {
+      /* 跨域时忽略 */
+    }
+  });
+  return out;
+}
+
+export function setRendererCss(css: string) {
+  const renderer = getRendererView();
+  if (!renderer) return;
+  const view = currentView();
+  if (view) lastCssByView.set(view, css);
+  renderer.setStyles?.(css);
+}
+
+export function rendererSize(): { size: number; viewSize: number; start: number; end: number } {
+  const r = getRendererView();
+  return {
+    size: r?.size ?? 0,
+    viewSize: r?.viewSize ?? 0,
+    start: r?.start ?? 0,
+    end: r?.end ?? 0,
+  };
+}
+
+export function scrollRendererBy(delta: number) {
+  const renderer = getRendererView();
+  if (!renderer || !renderer.scrolled) return;
+  renderer.containerPosition = Math.max(0, (renderer.containerPosition ?? 0) + delta);
+}
+
+export function scrollRendererTo(position: number) {
+  const renderer = getRendererView();
+  if (!renderer || !renderer.scrolled) return;
+  renderer.containerPosition = Math.max(0, position);
+}
