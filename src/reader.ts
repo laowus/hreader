@@ -111,7 +111,7 @@ interface RendererLike {
   setStyles?: (styles: string) => void;
   getContents?: () => { doc: Document }[];
   snap?: (vx: number, vy: number) => Promise<void> | void;
-  scrollToAnchor?: (anchor: Element, select?: boolean) => Promise<void>;
+  scrollToAnchor?: (anchor: Element | Range, select?: boolean) => Promise<void>;
 }
 
 let viewProvider: () => HTMLElement | null = () => null;
