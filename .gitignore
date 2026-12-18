@@ -11,6 +11,12 @@ dist
 dist-ssr
 *.local
 
+# Rust 编译产物
+target
+target-verify
+src-tauri/target
+src-tauri/target-verify
+
 # 测试用电子书
 books/
 

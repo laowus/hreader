@@ -9,21 +9,65 @@ export interface TocItem {
   subitems?: TocItem[];
 }
 
+export async function chooseBookFiles(defaultPath?: string): Promise<string[]> {
+  const result = await open({
+    multiple: true,
+    directory: false,
+    defaultPath,
+    filters: [
+      {
+        name: "电子书",
+        extensions: ["epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz"],
+      },
+    ],
+  });
+  if (typeof result === "string") return [result];
+  return Array.isArray(result) ? result : [];
+}
+
 export async function chooseEpubFile(defaultPath?: string): Promise<string | null> {
   const result = await open({
     multiple: false,
     directory: false,
     defaultPath,
-    filters: [{ name: "EPUB", extensions: ["epub"] }],
+    filters: [
+      {
+        name: "电子书",
+        extensions: ["epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz"],
+      },
+    ],
   });
   return typeof result === "string" ? result : null;
 }
 
-export async function openEpubInTauri(path: string): Promise<File> {
-  const name = await invoke<string>("open_epub", { path });
-  const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file");
+const MIME_BY_EXT: Record<string, string> = {
+  epub: "application/epub+zip",
+  mobi: "application/x-mobipocket-ebook",
+  azw: "application/vnd.amazon.ebook",
+  azw3: "application/vnd.amazon.ebook",
+  fb2: "application/fb2",
+  fbz: "application/zip",
+  cbz: "application/vnd.comicbook+zip",
+};
+
+function mimeForName(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+export async function openEpubInTauri(path: string, token: string): Promise<File> {
+  const name = await invoke<string>("open_epub", { path, token });
+  const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file", { token });
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  return new File([bytes as BlobPart], name, { type: "application/epub+zip" });
+  return new File([bytes as BlobPart], name, { type: mimeForName(name) });
+}
+
+export async function releaseOpenedFile(token: string): Promise<void> {
+  try {
+    await invoke("release_opened_file", { token });
+  } catch {
+    /* 释放失败时忽略 */
+  }
 }
 
 export function formatLanguageMap(x?: string | Record<string, string>): string {
@@ -100,6 +144,8 @@ export function destroyView(view: HTMLElement | null) {
 interface RendererLike {
   scrolled?: boolean;
   size?: number;
+  pages?: number;
+  page?: number;
   viewSize?: number;
   start?: number;
   end?: number;
@@ -107,9 +153,9 @@ interface RendererLike {
   containerPosition?: number;
   lastCss?: string;
   setStyles?: (styles: string) => void;
-  getContents?: () => { doc: Document }[];
+  getContents?: () => { index?: number; doc: Document }[];
   snap?: (vx: number, vy: number) => Promise<void> | void;
-  scrollToAnchor?: (anchor: Element, select?: boolean) => Promise<void>;
+  scrollToAnchor?: (anchor: Element | Range, select?: boolean) => Promise<void>;
 }
 
 let viewProvider: () => HTMLElement | null = () => null;
@@ -129,12 +175,28 @@ export function getRendererView(): RendererLike | null {
   if (!view) return null;
   const renderer = (view as unknown as { renderer?: RendererLike }).renderer;
   if (renderer && typeof renderer.setStyles === "function") return renderer;
-  for (const el of view.querySelectorAll("*")) {
+  const elements = Array.from(view.querySelectorAll("*"));
+  for (const el of elements) {
     const candidate = el as unknown as RendererLike;
     if (typeof candidate.setStyles === "function" && typeof candidate.getContents === "function")
       return candidate;
   }
   return null;
+}
+
+export function rendererContents(): {
+  index: number;
+  doc: Document;
+}[] {
+  const renderer = getRendererView();
+  if (!renderer) return [];
+  const contents = renderer.getContents?.() ?? [];
+  return contents
+    .filter((c) => c?.doc?.body)
+    .map((c, i) => ({
+      index: typeof c.index === "number" ? c.index : i,
+      doc: c.doc,
+    }));
 }
 
 export function rendererDocuments(): Document[] {
@@ -171,6 +233,25 @@ export function rendererSize(): { size: number; viewSize: number; start: number;
     start: r?.start ?? 0,
     end: r?.end ?? 0,
   };
+}
+
+export function rendererDirection(): { vertical: boolean; rtl: boolean } {
+  let vertical = false;
+  let rtl = false;
+  for (const doc of rendererDocuments()) {
+    try {
+      const win = doc.defaultView;
+      const body = doc.body;
+      if (!win || !body) continue;
+      const cs = win.getComputedStyle(body);
+      if (cs.writingMode.startsWith("vertical")) vertical = true;
+      if (body.dir === "rtl" || cs.direction === "rtl" || doc.documentElement?.dir === "rtl")
+        rtl = true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return { vertical, rtl };
 }
 
 export function scrollRendererBy(delta: number) {
