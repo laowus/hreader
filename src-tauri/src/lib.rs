@@ -38,7 +38,9 @@ pub fn run() {
             read_opened_file,
             tts::tts_speak,
             tts::tts_cancel,
-            tts::tts_available
+            tts::tts_available,
+            tts::tts_system_voices,
+            tts::tts_system_speak
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

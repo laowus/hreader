@@ -24,6 +24,8 @@ export interface TtsVoice {
   short: string;
   label: string;
   lang: string;
+  system?: boolean;
+  sysId?: string;
 }
 
 const VOICES: TtsVoice[] = [
@@ -44,6 +46,48 @@ const VOICES: TtsVoice[] = [
 ];
 
 export const ttsVoices = VOICES;
+
+interface SystemVoiceInfo {
+  index: number;
+  id: string;
+  name: string;
+  lang: string;
+  gender: string;
+}
+
+function systemVoiceLabel(v: SystemVoiceInfo): string {
+  let short = v.name;
+  const m = v.name.match(/Microsoft\s+([A-Za-z]+)\s+Desktop/i);
+  if (m) short = m[1];
+  const langLabel =
+    v.lang === "zh-CN"
+      ? "中文"
+      : v.lang === "en-US"
+        ? "英文"
+        : v.lang === "zh-TW"
+          ? "台湾"
+          : v.lang === "zh-HK"
+            ? "粤语"
+            : v.lang || "其他";
+  const gender = v.gender && v.gender !== "未知" ? v.gender : "语音";
+  return `系统·${short}（${gender}·${langLabel}）`;
+}
+
+function systemVoicesToOptions(list: SystemVoiceInfo[]): TtsVoice[] {
+  return list
+    .filter((v) => v.id)
+    .map((v) => ({
+      short: `sys:${v.id}`,
+      label: systemVoiceLabel(v),
+      lang: v.lang || "",
+      system: true,
+      sysId: v.id,
+    }));
+}
+
+export function findVoice(short: string): TtsVoice | undefined {
+  return ttsVoicesList.value.find((v) => v.short === short);
+}
 
 const RATE_OPTIONS = [
   { value: "-30%", label: "慢 0.7x" },
@@ -67,6 +111,72 @@ export const ttsProgress = ref({ done: 0, total: 0 });
 export const ttsPlaying = ref(false);
 export const ttsReminder = ref<BlockLocation | null>(null);
 export const ttsReminderText = ref("");
+
+let systemFailed = false;
+
+export async function loadSystemVoices() {
+  try {
+    const list = await invoke<SystemVoiceInfo[]>("tts_system_voices");
+    if (!Array.isArray(list) || !list.length) return;
+    const opts = systemVoicesToOptions(list);
+    ttsVoicesList.value = [...VOICES, ...opts];
+    if (ttsVoice.value.startsWith("sys:")) {
+      const still = opts.some((v) => v.short === ttsVoice.value);
+      if (!still) {
+        ttsVoice.value = VOICES[0].short;
+        localStorage.setItem("hreader:tts-voice", ttsVoice.value);
+      }
+    }
+  } catch (e) {
+    console.warn("[tts] load system voices failed", e);
+  }
+}
+
+function pickFallbackVoice(sysLang: string): string {
+  const want =
+    sysLang === "zh-TW"
+      ? "zh-TW-HsiaoChenNeural"
+      : sysLang === "zh-HK"
+        ? "zh-HK-HiuGaaiNeural"
+        : sysLang === "en-US"
+          ? "en-US-JennyNeural"
+          : "zh-CN-XiaoxiaoNeural";
+  return want;
+}
+
+export function friendlyError(raw: string): string {
+  const text = String(raw ?? "").trim();
+  if (!text) return "朗读出错，请稍后重试";
+  const lower = text.toLowerCase();
+  if (lower.includes("stream closed") || lower.includes("no turn.end")) {
+    return "网络波动，语音服务连接中断，会自动重试";
+  }
+  if (lower.includes("timeout") || lower.includes("超时")) {
+    return "语音服务响应超时，请检查网络后重试";
+  }
+  if (
+    lower.includes("network") ||
+    lower.includes("econn") ||
+    lower.includes("fetch") ||
+    lower.includes("dns") ||
+    lower.includes("连接")
+  ) {
+    return "网络连接失败，请检查网络后重试";
+  }
+  if (lower.includes("empty") || lower.includes("空音频")) {
+    return "该段文字无法合成语音，已自动跳过";
+  }
+  if (lower.includes("系统语音") || lower.includes("sapi")) {
+    return "系统语音不可用，已自动切换到在线语音";
+  }
+  if (lower.includes("read") || lower.includes("malloc") || lower.includes("play")) {
+    return "音频播放失败，请重试";
+  }
+  if (/\b[a-z]{3,}\b/i.test(text) && !/[\u4e00-\u9fa5]/.test(text)) {
+    return "朗读服务暂时不可用，请稍后重试";
+  }
+  return text;
+}
 
 interface Chunk {
   block: Element;
@@ -92,7 +202,9 @@ type UnlistenFn = () => void;
 
 const base64ToUrl = (b64: string) => {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  const blob = new Blob([bytes], { type: "audio/mpeg" });
+  const head = bytes.length >= 12 ? String.fromCharCode(...bytes.slice(0, 4)) : "";
+  const mime = head === "RIFF" ? "audio/wav" : "audio/mpeg";
+  const blob = new Blob([bytes], { type: mime });
   return URL.createObjectURL(blob);
 };
 
@@ -150,7 +262,7 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
     return;
   }
   if (payload.error) {
-    ttsError.value = payload.error;
+    ttsError.value = friendlyError(payload.error);
     releasePending();
     ttsSpeaking.value = false;
     return;
@@ -164,7 +276,7 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
   ttsPlaying.value = false;
   a.play().catch((e) => {
     console.warn("[tts] play failed", e);
-    ttsError.value = String(e);
+    ttsError.value = friendlyError(String(e));
   });
 }
 
@@ -239,9 +351,41 @@ async function requestNext() {
     activeId = id;
     spokenCursor.set(chunk.block, chunk.sentIndex);
     ttsProgress.value.done += 1;
-    console.debug("[tts] speak", { id, text: chunk.text.slice(0, 40) });
+    const voiceOpt = findVoice(ttsVoice.value);
+    console.debug("[tts] speak", { id, voice: ttsVoice.value, system: !!voiceOpt?.system });
     await markChunk(chunk, gen);
     if (gen !== runGen) return;
+    if (voiceOpt?.system && !systemFailed) {
+      try {
+        const b64 = await invoke<string>("tts_system_speak", {
+          text: chunk.text,
+          id: voiceOpt.sysId,
+          rate: ttsRate.value,
+        });
+        if (gen !== runGen) return;
+        await onResult({ id, audio: b64 });
+        continue;
+      } catch (e) {
+        console.warn("[tts] system speak failed, fallback to edge", e);
+        systemFailed = true;
+        const fb = pickFallbackVoice(voiceOpt.lang);
+        try {
+          await invoke("tts_speak", {
+            id,
+            text: chunk.text,
+            voice: fb,
+            rate: ttsRate.value,
+          });
+          continue;
+        } catch (e2) {
+          console.warn("[tts] fallback speak failed", e2);
+          ttsError.value = friendlyError(String(e2));
+          ttsSpeaking.value = false;
+          activeId = null;
+          return;
+        }
+      }
+    }
     try {
       await invoke("tts_speak", {
         id,
@@ -251,7 +395,7 @@ async function requestNext() {
       });
     } catch (e) {
       console.warn("[tts] speak failed", e);
-      ttsError.value = String(e);
+      ttsError.value = friendlyError(String(e));
       ttsSpeaking.value = false;
       activeId = null;
     }
@@ -486,6 +630,7 @@ export function stopSpeak() {
 export function setTtsVoice(v: string) {
   ttsVoice.value = v;
   localStorage.setItem("hreader:tts-voice", v);
+  if (findVoice(v)?.system) systemFailed = false;
   if (ttsSpeaking.value) {
     const block = speakingBlock;
     if (block && block.isConnected) {
@@ -555,5 +700,6 @@ export function useTts() {
     speakFromPageStart,
     setTtsVoice,
     setTtsRate,
+    loadSystemVoices,
   };
 }

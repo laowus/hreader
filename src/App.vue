@@ -18,6 +18,7 @@ import {
   SkipBack,
   SkipForward,
   Square,
+  TriangleAlert,
   Volume2,
 } from "lucide-vue-next";
 import WindowControls from "./components/WindowControls.vue";
@@ -72,6 +73,7 @@ const {
   resumeSpeak,
   setTtsVoice,
   setTtsRate,
+  loadSystemVoices,
 } = useTts();
 const ttsVoiceLabel = computed(
   () => ttsVoicesList.value.find((v) => v.short === ttsVoice.value)?.label ?? "声音",
@@ -79,6 +81,10 @@ const ttsVoiceLabel = computed(
 const ttsRateIndex = computed(() => {
   const i = ttsRateOptions.findIndex((r) => r.value === ttsRate.value);
   return i >= 0 ? i : 2;
+});
+const ttsErrorOpen = ref(false);
+watch(ttsError, (val) => {
+  ttsErrorOpen.value = !!val;
 });
 function onVoiceChange() {
   setTtsVoice(ttsVoice.value);
@@ -311,6 +317,7 @@ onMounted(() => {
   window.addEventListener("blur", onWindowBlur);
   watchReaderDocs();
   pageTicker = setInterval(syncPageText, 400);
+  loadSystemVoices();
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleKey);
@@ -583,7 +590,14 @@ onBeforeUnmount(() => {
               >
                 <Volume2 :size="18" />
               </button>
-              <span v-if="ttsError" class="tts-error">{{ ttsError }}</span>
+              <button
+                v-if="ttsError"
+                class="tts-error-btn"
+                title="查看提示"
+                @click.stop="ttsErrorOpen = !ttsErrorOpen"
+              >
+                <TriangleAlert :size="16" />
+              </button>
               <span
                 v-else-if="ttsSpeaking && ttsCurrentText"
                 class="tts-current"
@@ -595,6 +609,16 @@ onBeforeUnmount(() => {
                 {{ ttsCurrentText }}
               </span>
             </div>
+            <transition name="tts-tip">
+              <div
+                v-if="ttsError && ttsErrorOpen"
+                class="tts-error-tip"
+                @click.stop="ttsErrorOpen = false"
+                @mouseleave="ttsErrorOpen = false"
+              >
+                {{ ttsError }}
+              </div>
+            </transition>
             <div v-if="ttsVoiceOpen" class="tts-voice-panel" @click.stop>
               <button
                 v-for="v in ttsVoicesList"
@@ -1010,6 +1034,7 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .tts-bar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1252,14 +1277,47 @@ onBeforeUnmount(() => {
     transform: scaleY(1);
   }
 }
-.tts-error {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
+.tts-error-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 8px;
+  background: #fdecea;
   color: #c0392b;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.tts-error-btn:hover {
+  background: #fadbd8;
+}
+.tts-error-tip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  max-width: 260px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #c0392b;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-word;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  z-index: 30;
+  cursor: pointer;
+}
+.tts-tip-enter-active,
+.tts-tip-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.tts-tip-enter-from,
+.tts-tip-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
 }
 .tts-current {
   flex: 1 1 auto;
