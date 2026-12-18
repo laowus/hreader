@@ -131,7 +131,8 @@ export function getRendererView(): RendererLike | null {
   if (!view) return null;
   const renderer = (view as unknown as { renderer?: RendererLike }).renderer;
   if (renderer && typeof renderer.setStyles === "function") return renderer;
-  for (const el of view.querySelectorAll("*")) {
+  const elements = Array.from(view.querySelectorAll("*"));
+  for (const el of elements) {
     const candidate = el as unknown as RendererLike;
     if (typeof candidate.setStyles === "function" && typeof candidate.getContents === "function")
       return candidate;
