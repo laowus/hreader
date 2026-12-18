@@ -5,16 +5,19 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Copy,
   FolderOpen,
+  Headphones,
   ListTree,
+  LocateFixed,
   Pause,
   Play,
   ScrollText,
   SkipBack,
   SkipForward,
   Square,
-  Volume2,
 } from "lucide-vue-next";
 import WindowControls from "./components/WindowControls.vue";
 import type { TocItem } from "./reader";
@@ -29,8 +32,11 @@ import {
   goToHref,
   loading,
   lastPath,
+  locationCurrent,
+  locationTotal,
+  nextChapter,
   pickAndOpen,
-  percentLabel,
+  prevChapter,
   progress,
   reopenLast,
   scrollMode,
@@ -49,6 +55,7 @@ const {
   ttsVoice,
   ttsRate,
   ttsSpeaking,
+  ttsAwayFromReading,
   ttsError,
   ttsCurrentText,
   ttsProgress,
@@ -57,6 +64,7 @@ const {
   pauseSpeak,
   stopSpeak,
   speakFromBlock,
+  returnToReading,
   setTtsVoice,
   setTtsRate,
 } = useTts();
@@ -387,12 +395,23 @@ onBeforeUnmount(() => {
           <div class="footer-controls">
             <button
               class="tb"
+              title="上一章"
+              aria-label="上一章"
+              @click="prevChapter()"
+            >
+              <ChevronsLeft :size="16" />
+            </button>
+            <button
+              class="tb"
               title="上一页"
               aria-label="上一页"
               @click="turnPage(false)"
             >
               <ChevronLeft :size="16" />
             </button>
+            <span class="page-index">
+              {{ locationCurrent }} / {{ locationTotal }}
+            </span>
             <input
               class="progress"
               type="range"
@@ -401,7 +420,6 @@ onBeforeUnmount(() => {
               :value="Math.round(progress * 1000)"
               @input="onSeek"
             />
-            <span class="percent">{{ percentLabel || "0.0%" }}</span>
             <button
               class="tb"
               title="下一页"
@@ -409,6 +427,14 @@ onBeforeUnmount(() => {
               @click="turnPage(true)"
             >
               <ChevronRight :size="16" />
+            </button>
+            <button
+              class="tb"
+              title="下一章"
+              aria-label="下一章"
+              @click="nextChapter()"
+            >
+              <ChevronsRight :size="16" />
             </button>
             <span class="footer-sep" />
             <button
@@ -418,7 +444,7 @@ onBeforeUnmount(() => {
               :aria-label="ttsSpeaking ? '暂停朗读' : '开始朗读'"
               @click="onTtsToggle"
             >
-              <Volume2 :size="16" />
+              <Headphones :size="16" />
             </button>
           </div>
           <transition name="tts-slide">
@@ -455,6 +481,15 @@ onBeforeUnmount(() => {
                 @click="speakFromBlock(1)"
               >
                 <SkipForward :size="16" />
+              </button>
+              <button
+                v-if="ttsSpeaking && ttsAwayFromReading"
+                class="tb tts-return"
+                title="回到朗读位置"
+                aria-label="回到朗读位置"
+                @click="returnToReading()"
+              >
+                <LocateFixed :size="16" />
               </button>
               <span class="footer-sep" />
               <label class="tts-label">
@@ -777,12 +812,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
 }
-.percent {
+.page-index {
   flex: 0 0 auto;
-  min-width: 44px;
+  min-width: 88px;
   font-size: 12px;
   color: #555;
-  text-align: right;
+  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 .progress {
@@ -853,6 +888,10 @@ onBeforeUnmount(() => {
 .tts-error {
   font-size: 12px;
   color: #c0392b;
+}
+.tts-return {
+  color: #2f6feb;
+  animation: tts-pulse 1.6s ease-in-out infinite;
 }
 .tts-current {
   flex: 1 1 160px;

@@ -7,6 +7,9 @@ declare module "foliate-js/view.js" {
     label?: string;
     tocItem?: { label?: string };
     pageItem?: { label?: string };
+    section?: { current: number; total: number };
+    location?: { current: number; next: number; total: number };
+    time?: { section: number; total: number };
     range?: Range;
   }
 

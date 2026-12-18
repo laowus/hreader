@@ -3,14 +3,17 @@ import { listen } from "@tauri-apps/api/event";
 import { onBeforeUnmount, ref } from "vue";
 import {
   adjacentBlock,
-  atBookEnd,
   cancelFollow,
   currentPageIndex,
   followSentence,
+  getManualTurnSeq,
   highlightSentence,
+  isScrolledMode,
+  locationSignature,
   onPageChange,
   pageSentenceChunks,
-  totalPages,
+  scrollToBlock,
+  setPageEventsSuppressed,
   turnPage,
 } from "./useReader";
 
@@ -54,6 +57,7 @@ export const ttsVoicesList = ref<TtsVoice[]>(VOICES);
 export const ttsVoice = ref(localStorage.getItem("hreader:tts-voice") || VOICES[0].short);
 export const ttsRate = ref(localStorage.getItem("hreader:tts-rate") || "+0%");
 export const ttsSpeaking = ref(false);
+export const ttsAwayFromReading = ref(false);
 export const ttsError = ref("");
 export const ttsCurrentText = ref("");
 export const ttsProgress = ref({ done: 0, total: 0 });
@@ -111,6 +115,8 @@ async function markChunk(chunk: Chunk | null, gen: number) {
   highlightSentence(chunk.block, chunk.sentIndex);
   ttsCurrentText.value = chunk.text;
   await followSentence(chunk.block, chunk.sentIndex);
+  if (gen !== runGen) return;
+  ttsAwayFromReading.value = false;
 }
 
 async function onResult(payload: { id?: string; audio?: string; error?: string; skipped?: boolean }) {
@@ -143,51 +149,46 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
 }
 
 async function refillFromPage(): Promise<boolean> {
-  const takeFresh = () => {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     const raw = pageSentenceChunks();
-    return raw.filter((c) => {
+    const fresh = raw.filter((c) => {
       const spoken = spokenCursor.get(c.block);
       return spoken === undefined || c.sentIndex > spoken;
     });
-  };
-  const first = takeFresh();
-  console.debug("[tts] refill", {
-    raw: first.length,
-    queue: queue.length,
-    speaking: ttsSpeaking.value,
-    wantMore,
-    page: currentPageIndex(),
-    pages: totalPages(),
-  });
-  if (first.length) {
-    queue.push(...first);
-    ttsProgress.value.total += first.length;
-    return true;
-  }
-  if (!ttsSpeaking.value || !wantMore || atBookEnd()) return false;
-  const before = currentPageIndex();
-  await turnPage(true, true);
-  await delay(360);
-  if (!ttsSpeaking.value || !wantMore || atBookEnd()) return false;
-  const after = currentPageIndex();
-  console.debug("[tts] turned", { before, after });
-  const second = takeFresh();
-  if (second.length) {
-    queue.push(...second);
-    ttsProgress.value.total += second.length;
-    return true;
+    const toRead = fresh.length ? fresh : attempt > 0 ? raw : [];
+    if (toRead.length) {
+      queue.push(...toRead);
+      ttsProgress.value.total += toRead.length;
+      return true;
+    }
+    if (!ttsSpeaking.value || !wantMore) return false;
+    const seqBefore = getManualTurnSeq();
+    const sigBefore = locationSignature();
+    await turnPage(true, true);
+    await delay(360);
+    if (seqBefore !== getManualTurnSeq()) return false;
+    if (!ttsSpeaking.value || !wantMore) return false;
+    if (locationSignature() === sigBefore) return false;
   }
   return false;
 }
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function dbg(msg: string) {
+  document.title = `DBG ${msg}`;
+}
+
 async function requestNext() {
   if (!ttsSpeaking.value || !wantMore) return;
   if (pendingAudio || activeId) return;
   const gen = runGen;
   if (!queue.length) {
-    if (!(await refillFromPage())) {
+    dbg(`empty sig=${locationSignature()} raw=${pageSentenceChunks().length}`);
+    const sigA = locationSignature();
+    const ok = await refillFromPage();
+    dbg(`refill ok=${ok} before=${sigA} after=${locationSignature()} raw=${pageSentenceChunks().length}`);
+    if (!ok) {
       if (gen === runGen) ttsSpeaking.value = false;
       return;
     }
@@ -232,8 +233,9 @@ function playNext() {
   requestNext();
 }
 
-export function recallToCurrentPage() {
+export function recallToCurrentPage(targetPage?: number) {
   if (!ttsSpeaking.value || !wantMore) return;
+  const scrolled = isScrolledMode();
   cancelFollow();
   runGen += 1;
   queue = [];
@@ -245,11 +247,40 @@ export function recallToCurrentPage() {
   invoke("tts_cancel").catch(() => {});
   ttsProgress.value = { done: 0, total: 0 };
   ttsError.value = "";
+  ttsAwayFromReading.value = false;
   if (recallTimer) clearTimeout(recallTimer);
-  recallTimer = setTimeout(() => {
+  setPageEventsSuppressed(true);
+  const gen = runGen;
+  recallTimer = setTimeout(async () => {
     recallTimer = null;
+    if (!scrolled) {
+      let waited = 0;
+      while (gen === runGen && waited < 600) {
+        const now = currentPageIndex();
+        if (typeof targetPage !== "number" || now === targetPage) break;
+        await delay(60);
+        waited += 60;
+      }
+    }
+    await delay(180);
+    if (gen !== runGen) return;
+    setPageEventsSuppressed(false);
     void requestNext();
-  }, 320);
+  }, 60);
+}
+
+export function returnToReading() {
+  if (!ttsSpeaking.value || !wantMore) return;
+  const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
+  if (!block) {
+    ttsAwayFromReading.value = false;
+    return;
+  }
+  setPageEventsSuppressed(true);
+  void scrollToBlock(block).finally(() => {
+    setPageEventsSuppressed(false);
+    ttsAwayFromReading.value = false;
+  });
 }
 
 export async function startSpeak() {
@@ -266,6 +297,7 @@ export async function startSpeak() {
   queue = [];
   spokenCursor = new WeakMap();
   if (!activeId) ttsProgress.value = { done: 0, total: 0 };
+  ttsAwayFromReading.value = false;
   if (!unlisten) {
     unlisten = await listen<{ id?: string; audio?: string; error?: string; skipped?: boolean }>(
       "tts://result",
@@ -282,6 +314,7 @@ export function pauseSpeak() {
     clearTimeout(recallTimer);
     recallTimer = null;
   }
+  setPageEventsSuppressed(false);
   wantMore = false;
   ttsSpeaking.value = false;
   activeId = null;
@@ -340,6 +373,7 @@ export function stopSpeak() {
     clearTimeout(recallTimer);
     recallTimer = null;
   }
+  setPageEventsSuppressed(false);
   wantMore = false;
   ttsSpeaking.value = false;
   queue = [];
@@ -376,11 +410,9 @@ export function setTtsRate(r: string) {
 }
 
 export function useTts() {
-  const offPageChange = onPageChange((page, programmatic) => {
+  const offPageChange = onPageChange(() => {
     if (!ttsSpeaking.value || !wantMore) return;
-    if (programmatic) return;
-    console.debug("[tts] manual page change", page);
-    recallToCurrentPage();
+    ttsAwayFromReading.value = true;
   });
   onBeforeUnmount(() => {
     offPageChange();
@@ -393,6 +425,7 @@ export function useTts() {
     ttsVoice,
     ttsRate,
     ttsSpeaking,
+    ttsAwayFromReading,
     ttsError,
     ttsCurrentText,
     ttsProgress,
@@ -402,6 +435,7 @@ export function useTts() {
     stopSpeak,
     speakFromBlock,
     recallToCurrentPage,
+    returnToReading,
     setTtsVoice,
     setTtsRate,
   };
