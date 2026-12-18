@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+﻿﻿<script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -23,7 +23,7 @@ import {
 import WindowControls from "./components/WindowControls.vue";
 import { useTts } from "./core/useTts";
 import { rendererDocuments } from "./core/reader";
-import { touchBook } from "./core/useLibrary";
+import { touchBook, setBookCover, setBookProgress, setBookMeta } from "./core/useLibrary";
 import {
   bookInfo,
   chapterLabel,
@@ -343,8 +343,55 @@ async function loadBook() {
   if (ok) {
     savingId = bookId;
     touchBook(bookId);
+    syncLibraryProgress();
+    syncLibraryMeta();
   }
 }
+
+function syncLibraryMeta() {
+  if (!bookId) return;
+  setBookMeta(bookId, {
+    title: bookInfo.value.title,
+    author: bookInfo.value.author,
+  });
+}
+
+async function captureCover() {
+  if (!bookId) return;
+  const blobUrl = bookInfo.value.coverUrl;
+  if (!blobUrl) return;
+  try {
+    const blob = await (await fetch(blobUrl)).blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    if (dataUrl) setBookCover(bookId, dataUrl);
+  } catch {
+    /* 封面读取失败时忽略 */
+  }
+}
+
+function syncLibraryProgress() {
+  if (!savingId) return;
+  setBookProgress(savingId, progress.value);
+}
+
+watch(
+  () => bookInfo.value.coverUrl,
+  (url) => {
+    if (url) void captureCover();
+  },
+);
+
+watch(
+  () => progress.value,
+  () => {
+    if (savingId) setBookProgress(savingId, progress.value);
+  },
+);
 
 function closeTtsPanel() {
   ttsPanelOpen.value = false;
@@ -353,6 +400,7 @@ function closeTtsPanel() {
 }
 
 async function onReadingClose() {
+  flushToLibrary();
   await destroyCurrentWindow();
 }
 
@@ -382,6 +430,15 @@ function saveCurrentLocation() {
   } catch {
     /* 存储失败时忽略 */
   }
+}
+
+function flushToLibrary() {
+  saveCurrentLocation();
+  if (savingId) setBookProgress(savingId, progress.value);
+  void getCurrentWindow().emitTo("main", "hreader:library-changed", {
+    id: savingId ?? "",
+    progress: progress.value,
+  });
 }
 
 function syncPageText() {
@@ -422,6 +479,8 @@ watch(showSidebar, (open) => {
 
 let tocTicker: ReturnType<typeof setInterval> | null = null;
 
+let unlistenClose: (() => void) | null = null;
+
 onMounted(() => {
   window.addEventListener("keydown", handleKey);
   window.addEventListener("mousemove", onWindowMouseMove);
@@ -434,6 +493,13 @@ onMounted(() => {
     if (showSidebar.value) refreshActiveToc();
   }, 700);
   saveTicker = setInterval(saveCurrentLocation, 1500);
+  void getCurrentWindow()
+    .onCloseRequested(() => {
+      flushToLibrary();
+    })
+    .then((un) => {
+      unlistenClose = un;
+    });
   loadSystemVoices();
   void loadBook();
 });
@@ -443,7 +509,10 @@ onBeforeUnmount(() => {
   window.removeEventListener("mouseout", onWindowMouseOut);
   document.removeEventListener("pointerdown", onReaderPointerDown, true);
   window.removeEventListener("blur", onWindowBlur);
+  unlistenClose?.();
+  unlistenClose = null;
   saveCurrentLocation();
+  if (savingId) setBookProgress(savingId, progress.value);
   closeTtsPanel();
   if (readerWatchTimer) {
     clearInterval(readerWatchTimer);

@@ -1,4 +1,5 @@
 import "foliate-js/view.js";
+import { makeBook } from "foliate-js/view.js";
 import * as CFI from "foliate-js/epubcfi.js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -67,6 +68,44 @@ export async function releaseOpenedFile(token: string): Promise<void> {
     await invoke("release_opened_file", { token });
   } catch {
     /* 释放失败时忽略 */
+  }
+}
+
+export interface BookMeta {
+  title?: string;
+  author?: string;
+  cover?: string;
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function readBookMeta(path: string): Promise<BookMeta> {
+  const token = `meta-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    const file = await openEpubInTauri(path, token);
+    const book = await makeBook(file);
+    const meta: BookMeta = {
+      title: formatLanguageMap(book.metadata?.title) || undefined,
+      author: formatLanguageMap(book.metadata?.author) || undefined,
+    };
+    try {
+      const cover = await book.getCover?.();
+      if (cover) meta.cover = await blobToDataUrl(cover);
+    } catch {
+      /* 封面提取失败时忽略 */
+    }
+    return meta;
+  } catch {
+    return {};
+  } finally {
+    await releaseOpenedFile(token);
   }
 }
 

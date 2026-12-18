@@ -62,6 +62,11 @@ function formatTag(format: string): string {
   return format ? format.toUpperCase() : "BOOK";
 }
 
+function percentOf(progress: number | undefined): string {
+  const p = Math.round((progress ?? 0) * 100);
+  return `${p}%`;
+}
+
 defineExpose({ addBooks });
 </script>
 
@@ -110,12 +115,19 @@ defineExpose({ addBooks });
         @click="onOpen(book)"
       >
         <div class="book-spine">
+          <img v-if="book.cover" class="book-cover" :src="book.cover" :alt="book.name" />
+          <template v-else>
+            <BookOpen :size="30" class="book-glyph" />
+          </template>
           <span class="book-format">{{ formatTag(book.format) }}</span>
-          <BookOpen :size="30" class="book-glyph" />
         </div>
         <div class="book-meta">
-          <span class="book-name">{{ book.name }}</span>
-          <span class="book-date">{{ formatDate(book.addedAt) }}</span>
+          <span class="book-name">{{ book.title || book.name }}</span>
+          <span v-if="book.author" class="book-author">{{ book.author }}</span>
+          <div class="book-progress" v-if="book.progress !== undefined">
+            <span class="book-progress-text">{{ percentOf(book.progress) }}</span>
+          </div>
+          <span v-else class="book-date">{{ formatDate(book.addedAt) }}</span>
         </div>
         <button
           class="book-remove"
@@ -247,9 +259,9 @@ defineExpose({ addBooks });
   min-height: 0;
   overflow-y: auto;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 18px;
-  padding: 22px;
+  grid-template-columns: repeat(auto-fill, minmax(134px, 1fr));
+  gap: 14px;
+  padding: 18px;
   box-sizing: border-box;
   align-content: start;
 }
@@ -257,52 +269,63 @@ defineExpose({ addBooks });
   position: relative;
   display: flex;
   flex-direction: column;
-  border-radius: 12px;
+  border-radius: 10px;
   background: #fff;
-  box-shadow: 0 2px 10px rgba(30, 40, 70, 0.08);
+  box-shadow: 0 2px 8px rgba(30, 40, 70, 0.08);
   cursor: pointer;
   overflow: hidden;
   transition: transform 0.16s ease, box-shadow 0.16s ease;
 }
 .book-card:hover {
-  transform: translateY(-3px);
-  box-shadow: 0 8px 22px rgba(30, 40, 70, 0.16);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(30, 40, 70, 0.16);
 }
 .book-spine {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 132px;
+  height: 106px;
   background: linear-gradient(140deg, #dfe9fb 0%, #c9d9f4 100%);
   color: #45629a;
+  overflow: hidden;
+}
+.book-spine:has(.book-cover) {
+  background: #f4f4f2;
+}
+.book-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 .book-glyph {
   opacity: 0.55;
 }
 .book-format {
   position: absolute;
-  top: 10px;
-  left: 10px;
-  padding: 2px 7px;
-  font-size: 10px;
+  top: 8px;
+  left: 8px;
+  padding: 2px 6px;
+  font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: #2f6feb;
-  background: rgba(255, 255, 255, 0.85);
-  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: 4px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 .book-meta {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px 12px;
+  gap: 3px;
+  padding: 8px 10px 10px;
 }
 .book-name {
-  font-size: 13px;
+  font-size: 11.5px;
   font-weight: 500;
   color: #2b2b2b;
-  line-height: 1.35;
+  line-height: 1.3;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   line-clamp: 2;
@@ -310,21 +333,38 @@ defineExpose({ addBooks });
   overflow: hidden;
   word-break: break-all;
 }
+.book-author {
+  font-size: 9.5px;
+  color: #8a8f98;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .book-date {
-  font-size: 11px;
+  font-size: 9.5px;
   color: #9a9a9a;
+}
+.book-progress {
+  display: flex;
+  align-items: center;
+}
+.book-progress-text {
+  font-size: 9.5px;
+  color: #6c7a90;
+  font-variant-numeric: tabular-nums;
 }
 .book-remove {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 6px;
+  right: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 22px;
+  height: 22px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: rgba(255, 255, 255, 0.8);
   color: #b25a5a;
   cursor: pointer;
