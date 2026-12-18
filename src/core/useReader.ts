@@ -9,6 +9,7 @@ import {
   openEpubInTauri,
   readerCssFor,
   readCfiFromDocument,
+  releaseOpenedFile,
   rendererContents,
   rendererDirection,
   rendererDocuments,
@@ -17,6 +18,7 @@ import {
   setRendererViewProvider,
   type TocItem,
 } from "./reader";
+import { buildWindowToken } from "./windows";
 
 export interface TocEntry {
   label: string;
@@ -311,10 +313,16 @@ function scheduleSyncActiveToc() {
   }, 80);
 }
 
+let activeToken = "";
+
 export async function closeBook() {
   stopWatchPageChanges();
   destroyView(viewRef.value);
   viewRef.value = null;
+  if (activeToken) {
+    void releaseOpenedFile(activeToken);
+    activeToken = "";
+  }
   programmaticTurns = 0;
   lastRelocatedPage = 0;
   revokeCover();
@@ -360,11 +368,13 @@ export async function openBook(
   path: string,
   host: HTMLElement,
   lastLocation: unknown = null,
+  token: string = buildWindowToken("reader"),
 ): Promise<boolean> {
   loading.value = true;
   await closeBook();
   try {
-    const file = await openEpubInTauri(path);
+    activeToken = token;
+    const file = await openEpubInTauri(path, token);
     const cssAtOpen = readerCssFor(scrollMode.value);
 
     const view = document.createElement("foliate-view") as unknown as View;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { BookOpen, FolderOpen, Trash2, UploadCloud } from "lucide-vue-next";
 import WindowControls from "./WindowControls.vue";
 import { addBooks, books, dragState, removeBook, type BookItem } from "../core/useLibrary";
@@ -7,7 +8,6 @@ import { addBooks, books, dragState, removeBook, type BookItem } from "../core/u
 const emit = defineEmits<{
   (e: "open", path: string, id: string): void;
   (e: "pick"): void;
-  (e: "close"): void;
 }>();
 
 const hoverDragging = ref(false);
@@ -37,6 +37,14 @@ function onDrop(e: DragEvent) {
 
 function onOpen(book: BookItem) {
   emit("open", book.path, book.id);
+}
+
+async function exitApp() {
+  try {
+    await getCurrentWindow().hide();
+  } catch (e) {
+    console.warn("[window] hide failed", e);
+  }
 }
 
 function onRemove(e: MouseEvent, book: BookItem) {
@@ -80,7 +88,7 @@ defineExpose({ addBooks });
           <span>添加书籍</span>
         </button>
       </div>
-      <WindowControls class="no-drag" inline @close="emit('close')" />
+      <WindowControls class="no-drag" inline @close="exitApp" />
     </header>
 
     <div v-if="!bookCount" class="lib-empty">

@@ -55,11 +55,19 @@ function mimeForName(name: string): string {
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
-export async function openEpubInTauri(path: string): Promise<File> {
-  const name = await invoke<string>("open_epub", { path });
-  const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file");
+export async function openEpubInTauri(path: string, token: string): Promise<File> {
+  const name = await invoke<string>("open_epub", { path, token });
+  const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file", { token });
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
   return new File([bytes as BlobPart], name, { type: mimeForName(name) });
+}
+
+export async function releaseOpenedFile(token: string): Promise<void> {
+  try {
+    await invoke("release_opened_file", { token });
+  } catch {
+    /* 释放失败时忽略 */
+  }
 }
 
 export function formatLanguageMap(x?: string | Record<string, string>): string {
