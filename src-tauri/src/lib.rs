@@ -13,8 +13,14 @@ fn open_epub(path: String, state: State<'_, OpenedFile>) -> Result<String, Strin
     let name = std::path::Path::new(&path)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("book.epub")
-        .to_string();
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| {
+            let ext = std::path::Path::new(&path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("epub");
+            format!("book.{}", ext)
+        });
     *state.0.lock().unwrap() = Some(bytes);
     Ok(name)
 }

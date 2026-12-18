@@ -9,21 +9,57 @@ export interface TocItem {
   subitems?: TocItem[];
 }
 
+export async function chooseBookFiles(defaultPath?: string): Promise<string[]> {
+  const result = await open({
+    multiple: true,
+    directory: false,
+    defaultPath,
+    filters: [
+      {
+        name: "电子书",
+        extensions: ["epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz"],
+      },
+    ],
+  });
+  if (typeof result === "string") return [result];
+  return Array.isArray(result) ? result : [];
+}
+
 export async function chooseEpubFile(defaultPath?: string): Promise<string | null> {
   const result = await open({
     multiple: false,
     directory: false,
     defaultPath,
-    filters: [{ name: "EPUB", extensions: ["epub"] }],
+    filters: [
+      {
+        name: "电子书",
+        extensions: ["epub", "mobi", "azw", "azw3", "fb2", "fbz", "cbz"],
+      },
+    ],
   });
   return typeof result === "string" ? result : null;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  epub: "application/epub+zip",
+  mobi: "application/x-mobipocket-ebook",
+  azw: "application/vnd.amazon.ebook",
+  azw3: "application/vnd.amazon.ebook",
+  fb2: "application/fb2",
+  fbz: "application/zip",
+  cbz: "application/vnd.comicbook+zip",
+};
+
+function mimeForName(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
 export async function openEpubInTauri(path: string): Promise<File> {
   const name = await invoke<string>("open_epub", { path });
   const raw = await invoke<ArrayBuffer | Uint8Array>("read_opened_file");
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  return new File([bytes as BlobPart], name, { type: "application/epub+zip" });
+  return new File([bytes as BlobPart], name, { type: mimeForName(name) });
 }
 
 export function formatLanguageMap(x?: string | Record<string, string>): string {
@@ -109,7 +145,7 @@ interface RendererLike {
   containerPosition?: number;
   lastCss?: string;
   setStyles?: (styles: string) => void;
-  getContents?: () => { doc: Document }[];
+  getContents?: () => { index?: number; doc: Document }[];
   snap?: (vx: number, vy: number) => Promise<void> | void;
   scrollToAnchor?: (anchor: Element | Range, select?: boolean) => Promise<void>;
 }
@@ -138,6 +174,21 @@ export function getRendererView(): RendererLike | null {
       return candidate;
   }
   return null;
+}
+
+export function rendererContents(): {
+  index: number;
+  doc: Document;
+}[] {
+  const renderer = getRendererView();
+  if (!renderer) return [];
+  const contents = renderer.getContents?.() ?? [];
+  return contents
+    .filter((c) => c?.doc?.body)
+    .map((c, i) => ({
+      index: typeof c.index === "number" ? c.index : i,
+      doc: c.doc,
+    }));
 }
 
 export function rendererDocuments(): Document[] {

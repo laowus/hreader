@@ -7,6 +7,10 @@ const props = withDefaults(defineProps<{ inline?: boolean }>(), {
   inline: false,
 });
 
+const emit = defineEmits<{
+  (e: "close"): void;
+}>();
+
 const win = getCurrentWindow();
 const visible = ref(props.inline);
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -46,14 +50,17 @@ onBeforeUnmount(() => {
 const minimize = () => win.minimize().catch((e) => console.warn("[window] minimize failed", e));
 const toggleMaximize = () =>
   win.toggleMaximize().catch((e) => console.warn("[window] toggleMaximize failed", e));
-const close = () => win.close().catch((e) => console.warn("[window] close failed", e));
+const close = () => {
+  console.log("[window] close clicked, inline =", props.inline);
+  emit("close");
+  win.close().catch((e) => console.warn("[window] close failed", e));
+};
 </script>
 
 <template>
   <div
     class="window-controls"
     :class="{ visible, inline }"
-    data-tauri-drag-region
     @mouseenter="show"
     @mouseleave="scheduleHide"
   >

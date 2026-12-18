@@ -1,4 +1,4 @@
-import { ref, shallowRef } from "vue";
+import { computed, ref, shallowRef } from "vue";
 import type { FoliateBook, RelocateDetail, View } from "foliate-js/view.js";
 import {
   chooseEpubFile,
@@ -9,6 +9,7 @@ import {
   openEpubInTauri,
   readerCssFor,
   readCfiFromDocument,
+  rendererContents,
   rendererDirection,
   rendererDocuments,
   scrollRendererTo,
@@ -16,6 +17,13 @@ import {
   setRendererViewProvider,
   type TocItem,
 } from "./reader";
+
+export interface TocEntry {
+  label: string;
+  href?: string;
+  depth: number;
+  key: number;
+}
 
 export const bookInfo = ref({ title: "", author: "", coverUrl: "" });
 export const toc = ref<TocItem[]>([]);
@@ -26,6 +34,24 @@ export const locationLabel = ref("");
 export const chapterLabel = ref("");
 export const pageLabel = ref("");
 export const percentLabel = ref("");
+export const tocEntries = computed(() => {
+  const out: TocEntry[] = [];
+  const walk = (items: TocItem[], depth: number) => {
+    for (const item of items) {
+      const entry: TocEntry = {
+        label: (item.label ?? "").trim() || "(无标题)",
+        href: item.href,
+        depth,
+        key: out.length,
+      };
+      out.push(entry);
+      if (item.subitems?.length) walk(item.subitems, depth + 1);
+    }
+  };
+  walk(toc.value, 0);
+  return out;
+});
+export const activeTocKey = ref(-1);
 export const viewRef = shallowRef<View | null>(null);
 export const lastPath = ref(localStorage.getItem("hreader:last-path") ?? "");
 export const scrollMode = ref(
@@ -45,6 +71,7 @@ const revokeCover = () => {
 };
 
 let programmaticTurns = 0;
+let autoFollowHold = 0;
 let manualTurnSeq = 0;
 let lastRelocatedPage = 0;
 let pageWatchTimer: ReturnType<typeof setInterval> | null = null;
@@ -61,7 +88,7 @@ export function onPageChange(
 
 function emitPageChange(page: number) {
   if (page === lastRelocatedPage) return;
-  const programmatic = programmaticTurns > 0;
+  const programmatic = programmaticTurns > 0 || autoFollowHold > 0;
   lastRelocatedPage = page;
   for (const fn of pageChangeListeners) {
     try {
@@ -94,6 +121,165 @@ function stopWatchPageChanges() {
   }
 }
 
+function splitHref(href: string): { path: string; fragment: string } {
+  const [rawPath = "", rawFragment = ""] = href.split("#");
+  const decode = (v: string) => {
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  };
+  return { path: decode(rawPath).trim(), fragment: decode(rawFragment).trim() };
+}
+
+function pathToSection(path: string): number {
+  const book = viewRef.value?.book as unknown as {
+    sections?: { id?: string }[];
+    resources?: { spine?: { href?: string }[] };
+  };
+  if (!path) return -1;
+  const sections = book?.sections ?? [];
+  const spine = book?.resources?.spine ?? [];
+  for (let i = 0; i < spine.length; i++) {
+    if (spine[i]?.href === path) return i;
+  }
+  for (let i = 0; i < sections.length; i++) {
+    if (sections[i]?.id === path) return i;
+  }
+  return -1;
+}
+
+interface TocAnchor {
+  key: number;
+  section: number;
+  domId: string;
+}
+
+function tocAnchors(): TocAnchor[] {
+  const out: TocAnchor[] = [];
+  const book = viewRef.value?.book as unknown as {
+    sections?: { id?: string | number }[];
+    resolveHref?: (href: string) => { index?: number } | null;
+  };
+  const sections = book?.sections ?? [];
+  let lastSection = -1;
+  let lastPath = "";
+  const basePath = splitHref(tocEntries.value.find((e) => e.href)?.href ?? "").path;
+
+  for (const e of tocEntries.value) {
+    if (!e.href) continue;
+    const raw = e.href.trim();
+    const posMatch = raw.match(/filepos:([^\s#?]+)/i);
+    if (posMatch) {
+      const pos = posMatch[1];
+      let section = lastSection;
+      const resolved = book?.resolveHref?.(`filepos:${pos}`);
+      if (typeof resolved?.index === "number") section = resolved.index;
+      if (section < 0) section = 0;
+      lastSection = section;
+      out.push({ key: e.key, section, domId: `filepos${pos}` });
+      continue;
+    }
+    const { path, fragment } = splitHref(raw);
+    if (!path && !fragment) continue;
+    const section = pathToSection(path || lastPath || basePath);
+    if (section < 0) continue;
+    if (path) lastPath = path;
+    lastSection = section;
+    const domId = fragment || (sections[section]?.id != null ? `hreader-sec-${section}` : "");
+    out.push({ key: e.key, section, domId });
+  }
+  return out;
+}
+
+function findFragmentElement(doc: Document, id: string): Element | null {
+  if (!id) return null;
+  try {
+    return doc.getElementById(id) ?? doc.querySelector(`[name="${CSS.escape(id)}"]`);
+  } catch {
+    return null;
+  }
+}
+
+function visibleAnchor(contents: { index: number; doc: Document }[]): Range | null {
+  const renderer = getRendererView() as unknown as {
+    page?: number;
+    pages?: number;
+    scrolled?: boolean;
+  } | null;
+  if (renderer?.scrolled) {
+    for (const c of contents) {
+      const body = c.doc.body;
+      if (!body) continue;
+      const blocks = Array.from(
+        body.querySelectorAll("p, li, blockquote, h1, h2, h3, h4, h5, h6, div"),
+      );
+      for (const el of blocks) {
+        const rect = el.getBoundingClientRect();
+        if (rect.height <= 0) continue;
+        if (rect.bottom > 60 && rect.top < window.innerHeight) {
+          const r = c.doc.createRange();
+          r.setStart(el, 0);
+          r.setEnd(el, 0);
+          return r;
+        }
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function syncActiveToc(range: Range | null) {
+  const contents = rendererContents();
+  if (!contents.length || !tocEntries.value.length) {
+    activeTocKey.value = -1;
+    return;
+  }
+  const anchors = tocAnchors();
+  if (!anchors.length) return;
+
+  const active = contents.find((c) => {
+    if (!range) return false;
+    try {
+      return c.doc === range.startContainer.getRootNode();
+    } catch {
+      return false;
+    }
+  });
+  const cur = active ?? contents[0];
+  const doc = cur.doc;
+  const start = range?.startContainer ?? doc.body;
+
+  let best = -1;
+  for (const a of anchors) {
+    if (a.section < cur.index) {
+      best = a.key;
+      continue;
+    }
+    if (a.section > cur.index) break;
+    const el = findFragmentElement(doc, a.domId);
+    if (!el || range == null) {
+      best = a.key;
+      continue;
+    }
+    try {
+      const cmp = el.compareDocumentPosition(start);
+      if (cmp & Node.DOCUMENT_POSITION_FOLLOWING) best = a.key;
+    } catch {
+      best = a.key;
+    }
+  }
+  if (best === -1) best = anchors[0].key;
+  activeTocKey.value = best;
+}
+
+export function refreshActiveToc() {
+  pendingRange = visibleAnchor(rendererContents()) ?? pendingRange;
+  syncActiveToc(pendingRange);
+}
+
 function onRelocate(e: Event) {
   const detail = (e as CustomEvent<RelocateDetail>).detail;
   if (detail?.fraction != null) progress.value = detail.fraction;
@@ -110,6 +296,19 @@ function onRelocate(e: Event) {
       ? `${(detail.fraction * 100).toFixed(1)}%`
       : "";
   locationLabel.value = parts.join(" · ");
+  pendingRange = detail?.range ?? null;
+  scheduleSyncActiveToc();
+}
+
+let pendingRange: Range | null = null;
+let activeTocTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleSyncActiveToc() {
+  if (activeTocTimer) return;
+  activeTocTimer = setTimeout(() => {
+    activeTocTimer = null;
+    syncActiveToc(pendingRange);
+  }, 80);
 }
 
 export async function closeBook() {
@@ -126,6 +325,12 @@ export async function closeBook() {
   pageLabel.value = "";
   percentLabel.value = "";
   error.value = "";
+  activeTocKey.value = -1;
+  pendingRange = null;
+  if (activeTocTimer) {
+    clearTimeout(activeTocTimer);
+    activeTocTimer = null;
+  }
 }
 
 function applyFlow() {
@@ -151,7 +356,11 @@ export function toggleScrollMode() {
   setScrollMode(!scrollMode.value);
 }
 
-async function openBook(path: string, host: HTMLElement) {
+export async function openBook(
+  path: string,
+  host: HTMLElement,
+  lastLocation: unknown = null,
+): Promise<boolean> {
   loading.value = true;
   await closeBook();
   try {
@@ -193,11 +402,13 @@ async function openBook(path: string, host: HTMLElement) {
       if (blob) bookInfo.value.coverUrl = URL.createObjectURL(blob);
     });
 
-    await view.init({ lastLocation: null });
+    await view.init({ lastLocation });
     watchPageChanges();
     rememberPath(path);
+    return true;
   } catch (e) {
     error.value = String(e);
+    return false;
   } finally {
     loading.value = false;
   }
@@ -372,6 +583,16 @@ function installWheelTurn(view: View) {
 }
 
 let followLock: Promise<void> | null = null;
+
+export function holdAutoFollow(): () => void {
+  autoFollowHold += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    autoFollowHold = Math.max(0, autoFollowHold - 1);
+  };
+}
 
 export async function turnPage(next: boolean, programmatic = false) {
   if (!viewRef.value) return;

@@ -9,6 +9,7 @@ import {
   currentPageIndex,
   followSentence,
   goToBlock,
+  holdAutoFollow,
   revealBlock,
   highlightSentence,
   onPageChange,
@@ -247,7 +248,12 @@ async function markChunk(chunk: Chunk | null, gen: number) {
     if (chunk.block.isConnected) rememberPosition();
     return;
   }
-  await followSentence(chunk.block, chunk.sentIndex);
+  const releaseHold = holdAutoFollow();
+  try {
+    await followSentence(chunk.block, chunk.sentIndex);
+  } finally {
+    releaseHold();
+  }
 }
 
 async function onResult(payload: { id?: string; audio?: string; error?: string; skipped?: boolean }) {
@@ -309,18 +315,32 @@ async function refillFromPage(): Promise<boolean> {
   }
   if (!ttsSpeaking.value || !wantMore || followPaused || atBookEnd()) return false;
   const before = currentPageIndex();
-  await turnPage(true, true);
-  await delay(360);
-  if (!ttsSpeaking.value || !wantMore || atBookEnd()) return false;
-  const after = currentPageIndex();
-  console.debug("[tts] turned", { before, after });
-  const second = takeFresh();
-  if (second.length) {
-    queue.push(...second);
-    ttsProgress.value.total += second.length;
+  const releaseHold = holdAutoFollow();
+  try {
+    await turnPage(true, true);
+    await delay(420);
+    if (!ttsSpeaking.value || !wantMore) return false;
+    const after = currentPageIndex();
+    if (!queue.length && after === before && atBookEnd()) return false;
+    console.debug("[tts] turned", { before, after });
+    const second = takeFresh();
+    if (second.length) {
+      queue.push(...second);
+      ttsProgress.value.total += second.length;
+      return true;
+    }
+    const starter = pageStartChunk();
+    if (!starter) return false;
+    const fresh = chunksFrom(starter.block, starter.sentIndex);
+    if (!fresh.length) return false;
+    speakingBlock = starter.block;
+    speakingSentIndex = starter.sentIndex;
+    queue.push(...fresh);
+    ttsProgress.value.total += fresh.length;
     return true;
+  } finally {
+    releaseHold();
   }
-  return false;
 }
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -408,7 +428,8 @@ function playNext() {
   requestNext();
 }
 
-function rememberPosition() {
+function rememberPosition(force = false) {
+  if (!force && !ttsSpeaking.value) return;
   const block = speakingBlock ?? (queue[0]?.block ?? null);
   if (!block || !block.isConnected) return;
   const info = currentBlockInfo(block);
@@ -428,10 +449,14 @@ export function clearReminder() {
 }
 
 export function handleManualPageChange() {
-  if (!ttsSpeaking.value || !wantMore) return;
-  rememberPosition();
-  followPaused = true;
-  cancelFollow();
+  if (followPaused) return;
+  const active = speakingBlock && speakingBlock.isConnected;
+  if (!active && !ttsReminder.value) return;
+  rememberPosition(true);
+  if (ttsSpeaking.value && wantMore) {
+    followPaused = true;
+    cancelFollow();
+  }
 }
 
 export async function resumeSpeak() {
@@ -439,18 +464,21 @@ export async function resumeSpeak() {
   const text = loc?.text ?? "";
   clearReminder();
   followPaused = false;
-  if (ttsSpeaking.value && wantMore) {
-    let sent = speakingSentIndex;
-    let block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
-    if (!block && loc) {
-      block = await revealBlock(loc);
-      sent = loc.sentIndex ?? 0;
-    }
-    if (block && block.isConnected) {
-      highlightSentence(block, sent);
-      await followSentence(block, sent);
-    }
+  const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
+  if (ttsSpeaking.value && wantMore && block) {
+    const sent = speakingSentIndex;
+    highlightSentence(block, sent);
+    await followSentence(block, sent);
     return;
+  }
+  if (loc) {
+    const target = await revealBlock(loc);
+    if (target && target.isConnected) {
+      const sent = loc.sentIndex ?? 0;
+      highlightSentence(target, sent);
+      await followSentence(target, sent);
+      return;
+    }
   }
   await speakFromLocation(loc, text);
 }
@@ -520,7 +548,6 @@ export async function startSpeak() {
 }
 
 export function pauseSpeak() {
-  clearReminder();
   followPaused = false;
   runGen += 1;
   if (recallTimer) {
@@ -533,6 +560,7 @@ export function pauseSpeak() {
   activeId = null;
   audio?.pause();
   invoke("tts_cancel").catch(() => {});
+  rememberPosition(true);
 }
 
 export async function speakFromBlock(delta: 1 | -1) {
@@ -668,9 +696,9 @@ export function setTtsRate(r: string) {
 
 export function useTts() {
   const offPageChange = onPageChange((page, programmatic) => {
-    if (!ttsSpeaking.value || !wantMore) return;
     if (programmatic) return;
     if (followPaused) return;
+    if (!speakingBlock && !ttsSpeaking.value && !ttsReminder.value) return;
     console.debug("[tts] manual page change, remember and pause follow", page);
     handleManualPageChange();
   });

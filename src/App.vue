@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   BookOpen,
@@ -8,7 +8,6 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Copy,
-  FolderOpen,
   Headphones,
   ListTree,
   Pause,
@@ -22,8 +21,15 @@ import {
   Volume2,
 } from "lucide-vue-next";
 import WindowControls from "./components/WindowControls.vue";
-import type { TocItem } from "./reader";
-import { useTts } from "./useTts";
+import LibraryView from "./components/LibraryView.vue";
+import { useTts } from "./core/useTts";
+import { chooseBookFiles, rendererDocuments } from "./core/reader";
+import {
+  addBooks,
+  listenFileDrop,
+  stopListenFileDrop,
+  touchBook,
+} from "./core/useLibrary";
 import {
   bookInfo,
   chapterLabel,
@@ -34,23 +40,25 @@ import {
   goToHref,
   loading,
   lastPath,
-  pickAndOpen,
+  openBook,
   percentLabel,
   progress,
   reopenLast,
   scrollMode,
   setScrollMode,
-  toc,
+  tocEntries,
+  activeTocKey,
+  refreshActiveToc,
   turnPage,
   viewRef,
   goToSection,
   hasNextSection,
   hasPrevSection,
   pagePair,
-} from "./useReader";
+} from "./core/useReader";
 
 const host = ref<HTMLElement | null>(null);
-const showSidebar = ref(true);
+const showSidebar = ref(false);
 const cfiTip = ref("");
 const ttsPanelOpen = ref(false);
 const ttsVoiceOpen = ref(false);
@@ -106,10 +114,40 @@ function onTtsToggle() {
 }
 const toolbarVisible = ref(false);
 const toolbarPinned = ref(false);
+const footerVisible = ref(false);
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
+let footerHideTimer: ReturnType<typeof setTimeout> | null = null;
 
-const HOT_ZONE = 56;
+const HOT_ZONE = 42;
 const TOOL_ZONE = 220;
+const FOOTER_HOT_ZONE = 40;
+
+function showFooter() {
+  if (footerHideTimer) {
+    clearTimeout(footerHideTimer);
+    footerHideTimer = null;
+  }
+  footerVisible.value = true;
+}
+
+function scheduleHideFooter() {
+  if (footerHideTimer) clearTimeout(footerHideTimer);
+  footerHideTimer = setTimeout(() => {
+    footerVisible.value = false;
+    footerHideTimer = null;
+  }, 260);
+}
+
+function nearViewerBottom(clientX: number, clientY: number) {
+  const rect = viewerEl.value?.getBoundingClientRect();
+  if (!rect) return false;
+  return (
+    clientX >= rect.left &&
+    clientX <= rect.right &&
+    clientY >= rect.bottom - FOOTER_HOT_ZONE &&
+    clientY <= rect.bottom + 6
+  );
+}
 
 function showToolbar() {
   if (hideTimer) {
@@ -129,6 +167,7 @@ function scheduleHideToolbar() {
 }
 
 const toolbarEl = ref<HTMLElement | null>(null);
+const footerEl = ref<HTMLElement | null>(null);
 const viewerEl = ref<HTMLElement | null>(null);
 
 let lastMouseX = 0;
@@ -148,14 +187,13 @@ function nearViewerTop(clientX: number, clientY: number) {
 function onWindowMouseMove(e: MouseEvent) {
   lastMouseX = e.clientX;
   lastMouseY = e.clientY;
-  if (!toolbarVisible.value) {
-    if (nearViewerTop(e.clientX, e.clientY)) showToolbar();
-    else scheduleHideToolbar();
-    return;
-  }
+
   const target = e.target as Node | null;
-  const inButtons =
-    toolbarEl.value?.querySelector(".tb-group")?.contains(target) === true ||
+  const inFooter = footerEl.value?.contains(target) === true;
+  const atBottom = inFooter || nearViewerBottom(e.clientX, e.clientY);
+  const atTop = nearViewerTop(e.clientX, e.clientY);
+  const inToolbarButtons =
+    toolbarEl.value?.querySelector(".tb-left")?.contains(target) === true ||
     toolbarEl.value?.querySelector(".window-controls")?.contains(target) === true;
   const rect = viewerEl.value?.getBoundingClientRect();
   const nearLeftOrRight =
@@ -164,11 +202,15 @@ function onWindowMouseMove(e: MouseEvent) {
     e.clientY <= rect.top + HOT_ZONE &&
     ((e.clientX >= rect.left && e.clientX <= rect.left + TOOL_ZONE) ||
       (e.clientX >= rect.right - TOOL_ZONE && e.clientX <= rect.right));
-  if (inButtons || nearLeftOrRight) {
+
+  if (atTop || atBottom || inToolbarButtons || nearLeftOrRight) {
     showToolbar();
+    showFooter();
     return;
   }
+
   scheduleHideToolbar();
+  scheduleHideFooter();
 }
 
 function onReaderMouseMove(e: MouseEvent) {
@@ -183,21 +225,33 @@ function onWindowMouseOut(e: MouseEvent) {
 
 function onWindowBlur() {
   toolbarVisible.value = false;
+  footerVisible.value = false;
 }
 
 const listeningDocs = new Set<Document>();
+
+function onReaderPointerDown(e?: Event) {
+  if (!showSidebar.value) return;
+  const target = e?.target as Node | null;
+  if (target && sidebarEl.value?.contains(target)) return;
+  const path = e?.composedPath?.() ?? [];
+  if (path.some((n) => n instanceof Element && n.classList.contains("tb"))) return;
+  showSidebar.value = false;
+}
 
 function bindReaderEvents(doc: Document | null) {
   if (!doc || listeningDocs.has(doc)) return;
   listeningDocs.add(doc);
   doc.addEventListener("mousemove", onReaderMouseMove);
   doc.addEventListener("mouseleave", scheduleHideToolbar);
+  doc.addEventListener("pointerdown", onReaderPointerDown);
 }
 
 function unbindReaderEvents() {
   for (const doc of listeningDocs) {
     doc.removeEventListener("mousemove", onReaderMouseMove);
     doc.removeEventListener("mouseleave", scheduleHideToolbar);
+    doc.removeEventListener("pointerdown", onReaderPointerDown);
   }
   listeningDocs.clear();
 }
@@ -209,17 +263,24 @@ function watchReaderDocs() {
   readerWatchTimer = setInterval(() => {
     if (!host.value) return;
     const docs: Document[] = [];
-    const frames = host.value.querySelectorAll("iframe");
-    frames.forEach((f) => {
+    for (const doc of rendererDocuments()) {
+      if (doc) docs.push(doc);
+    }
+    try {
+      const inside = document.elementFromPoint(lastMouseX, lastMouseY);
+      const doc = inside?.getRootNode();
+      if (doc instanceof Document && doc !== document) docs.push(doc);
+    } catch {
+      /* 忽略 */
+    }
+    const total = host.value.querySelectorAll("iframe");
+    total.forEach((f) => {
       try {
         if (f.contentDocument) docs.push(f.contentDocument);
       } catch {
         /* 跨域时忽略 */
       }
     });
-    const current = document.elementFromPoint(lastMouseX, lastMouseY);
-    const doc = current?.ownerDocument;
-    if (doc && doc !== document) docs.push(doc);
     docs.forEach(bindReaderEvents);
   }, 400);
 }
@@ -248,19 +309,12 @@ async function onToolbarDoubleClick(e: MouseEvent) {
   }
 }
 
-const tocEntries = computed(() => {
-  const out: { item: TocItem; depth: number }[] = [];
-  const walk = (items: TocItem[], depth: number) => {
-    for (const item of items) {
-      out.push({ item, depth });
-      if (item.subitems?.length) walk(item.subitems, depth + 1);
-    }
-  };
-  walk(toc.value, 0);
-  return out;
-});
-
 function handleKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && showSidebar.value) {
+    e.preventDefault();
+    showSidebar.value = false;
+    return;
+  }
   if (!viewRef.value) return;
   if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") {
     e.preventDefault();
@@ -271,8 +325,91 @@ function handleKey(e: KeyboardEvent) {
   }
 }
 
+const reading = ref(false);
+
 async function openDialog() {
-  if (host.value) await pickAndOpen(host.value);
+  await pickAddAndOpen();
+}
+
+async function pickAddAndOpen() {
+  const paths = await chooseBookFiles();
+  if (!paths.length) return;
+  const added = addBooks(paths);
+  if (!added.length) return;
+  await onOpenBook(added[0].path, added[0].id);
+}
+
+function readSavedLocation(id: string): unknown | null {
+  try {
+    const raw = localStorage.getItem(`hreader:loc:${id}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function onOpenBook(path: string, id: string) {
+  closeTtsPanel();
+  const loc = readSavedLocation(id);
+  reading.value = true;
+  await nextTick();
+  if (!host.value) {
+    reading.value = false;
+    return;
+  }
+  const ok = await openBook(path, host.value, loc);
+  if (ok) {
+    savingId = id;
+    touchBook(id);
+  } else {
+    reading.value = false;
+    savingId = null;
+  }
+}
+
+async function onPickFromLibrary() {
+  await pickAddAndOpen();
+}
+
+function closeTtsPanel() {
+  ttsPanelOpen.value = false;
+  ttsVoiceOpen.value = false;
+  stopSpeak();
+}
+
+function backToLibrary() {
+  saveCurrentLocation();
+  closeTtsPanel();
+  closeBook();
+  savingId = null;
+  reading.value = false;
+}
+
+function onReadingClose() {
+  backToLibrary();
+}
+
+async function onLibraryClose() {
+  try {
+    await tauriWindow.close();
+  } catch (e) {
+    console.warn("[window] close failed", e);
+  }
+}
+
+let unlistenCloseRequest: (() => void) | null = null;
+
+async function setupCloseGuard() {
+  try {
+    unlistenCloseRequest = await tauriWindow.onCloseRequested((event) => {
+      console.log("[window] close requested, reading =", reading.value);
+      if (!reading.value) return;
+      event.preventDefault();
+      backToLibrary();
+    });
+  } catch (e) {
+    console.warn("[window] close guard failed", e);
+  }
 }
 
 async function reopenLastBook() {
@@ -290,12 +427,23 @@ async function onSeek(e: Event) {
   await goToFraction(value);
 }
 
-function itemLabel(item: TocItem) {
-  return (item.label ?? "").trim() || "(无标题)";
-}
-
 const pageText = ref("");
 let pageTicker: ReturnType<typeof setInterval> | null = null;
+
+let savingId: string | null = null;
+let saveTicker: ReturnType<typeof setInterval> | null = null;
+
+function saveCurrentLocation() {
+  if (!savingId || !viewRef.value) return;
+  const view = viewRef.value as unknown as { lastLocation?: unknown };
+  const loc = view.lastLocation;
+  if (!loc) return;
+  try {
+    localStorage.setItem(`hreader:loc:${savingId}`, JSON.stringify(loc));
+  } catch {
+    /* 存储失败时忽略 */
+  }
+}
 
 function syncPageText() {
   if (!viewRef.value) {
@@ -310,20 +458,59 @@ watch(viewRef, () => {
   syncPageText();
 }, { immediate: true });
 
+const sidebarEl = ref<HTMLElement | null>(null);
+
+async function scrollActiveTocIntoView() {
+  if (!showSidebar.value) return;
+  await nextTick();
+  const root = sidebarEl.value;
+  if (!root) return;
+  const item = root.querySelector<HTMLElement>(".toc-item.active");
+  if (!item) return;
+  item.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+
+watch(activeTocKey, () => {
+  void scrollActiveTocIntoView();
+});
+
+watch(showSidebar, (open) => {
+  if (open) {
+    refreshActiveToc();
+    void scrollActiveTocIntoView();
+  }
+});
+
+let tocTicker: ReturnType<typeof setInterval> | null = null;
+
 onMounted(() => {
   window.addEventListener("keydown", handleKey);
   window.addEventListener("mousemove", onWindowMouseMove);
   window.addEventListener("mouseout", onWindowMouseOut);
+  document.addEventListener("pointerdown", onReaderPointerDown, true);
   window.addEventListener("blur", onWindowBlur);
   watchReaderDocs();
   pageTicker = setInterval(syncPageText, 400);
+  tocTicker = setInterval(() => {
+    if (showSidebar.value) refreshActiveToc();
+  }, 700);
+  saveTicker = setInterval(saveCurrentLocation, 1500);
   loadSystemVoices();
+  void setupCloseGuard();
+  void listenFileDrop((paths) => {
+    addBooks(paths);
+  });
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleKey);
   window.removeEventListener("mousemove", onWindowMouseMove);
   window.removeEventListener("mouseout", onWindowMouseOut);
+  document.removeEventListener("pointerdown", onReaderPointerDown, true);
   window.removeEventListener("blur", onWindowBlur);
+  stopListenFileDrop();
+  unlistenCloseRequest?.();
+  unlistenCloseRequest = null;
+  saveCurrentLocation();
   if (readerWatchTimer) {
     clearInterval(readerWatchTimer);
     readerWatchTimer = null;
@@ -334,50 +521,78 @@ onBeforeUnmount(() => {
     clearInterval(pageTicker);
     pageTicker = null;
   }
+  if (saveTicker) {
+    clearInterval(saveTicker);
+    saveTicker = null;
+  }
+  if (tocTicker) {
+    clearInterval(tocTicker);
+    tocTicker = null;
+  }
   closeBook();
 });
 </script>
 
 <template>
   <div class="app">
-    <div class="body">
-      <aside v-if="showSidebar && viewRef" class="sidebar">
-        <div v-if="bookInfo.coverUrl" class="cover">
-          <img :src="bookInfo.coverUrl" alt="cover" />
+    <LibraryView
+      v-if="!reading"
+      @open="onOpenBook"
+      @pick="onPickFromLibrary"
+      @close="onLibraryClose"
+    />
+    <div v-else class="body">
+      <aside v-if="viewRef" ref="sidebarEl" class="sidebar" :class="{ open: showSidebar }">
+        <header class="sb-head">
+          <div v-if="bookInfo.coverUrl" class="sb-cover">
+            <img :src="bookInfo.coverUrl" alt="cover" />
+          </div>
+          <div class="sb-meta">
+            <h2 class="sb-title">{{ bookInfo.title || "HReader" }}</h2>
+            <p class="sb-author">{{ bookInfo.author }}</p>
+          </div>
+        </header>
+        <div class="sb-tools">
+          <span class="sb-tools-label">目录</span>
+          <span class="sb-tools-count">{{ tocEntries.length }} 章</span>
         </div>
-        <h2 class="book-title">{{ bookInfo.title || "HReader" }}</h2>
-        <p class="book-author">{{ bookInfo.author }}</p>
-        <hr />
-        <nav v-if="tocEntries.length" class="toc">
+        <nav v-if="tocEntries.length" class="toc" aria-label="目录">
           <ul>
             <li
-              v-for="(entry, i) in tocEntries"
-              :key="i"
-              :style="{ paddingLeft: `${8 + entry.depth * 14}px` }"
-              @click="entry.item.href && goToHref(entry.item.href)"
+              v-for="entry in tocEntries"
+              :key="entry.key"
+              class="toc-item"
+              :class="[`d${entry.depth > 3 ? 3 : entry.depth}`, { active: entry.key === activeTocKey }]"
+              :style="{ '--depth': entry.depth }"
+              @click="entry.href && goToHref(entry.href)"
             >
-              {{ itemLabel(entry.item) }}
+              <span class="toc-dot" />
+              <span class="toc-label">{{ entry.label }}</span>
             </li>
           </ul>
         </nav>
-        <p v-else class="toc-empty">无目录信息</p>
+        <p v-else class="toc-empty">本书没有目录信息</p>
       </aside>
 
-      <main ref="viewerEl" class="viewer">
-        <div class="viewer-topbar" @mousedown="startDragging" @dblclick="onToolbarDoubleClick">
-          <div class="topbar-title">
-            {{ chapterLabel || bookInfo.title || "HReader" }}
-          </div>
+      <main ref="viewerEl" class="viewer" @pointerdown="onReaderPointerDown">
+        <div
+          class="topbar-corner"
+          :class="{ hidden: toolbarVisible }"
+          @mousedown="startDragging"
+          @dblclick="onToolbarDoubleClick"
+        >
+          {{ chapterLabel || bookInfo.title || "HReader" }}
         </div>
-        <div class="top-hot-zone" @mouseenter="showToolbar" />
         <header
           ref="toolbarEl"
           class="toolbar"
           :class="{ visible: toolbarVisible }"
-          @mouseenter="showToolbar"
-          @mouseleave="scheduleHideToolbar"
+          @mouseenter="showToolbar(); showFooter()"
+          @mouseleave="scheduleHideToolbar(); scheduleHideFooter()"
+          @mousedown="startDragging"
+          @dblclick="onToolbarDoubleClick"
         >
-          <div class="tb-group">
+          <div class="tb-left">
             <div
               class="drag-handle"
               title="按住拖动窗口，双击最大化"
@@ -386,10 +601,6 @@ onBeforeUnmount(() => {
             >
               <BookOpen :size="15" />
             </div>
-            <span class="divider" />
-            <button class="tb" title="打开 EPUB" aria-label="打开 EPUB" @click="openDialog">
-              <FolderOpen :size="16" />
-            </button>
             <button
               class="tb"
               :class="{ active: showSidebar }"
@@ -420,13 +631,21 @@ onBeforeUnmount(() => {
               <Copy :size="16" />
             </button>
           </div>
-          <WindowControls class="no-drag" inline />
+          <div class="tb-center">
+            <span class="topbar-title" :class="{ visible: toolbarVisible }">
+              {{ bookInfo.title || "HReader" }}
+            </span>
+          </div>
+          <div class="tb-right">
+            <WindowControls class="no-drag" inline @close="onReadingClose" />
+          </div>
         </header>
+        <div class="top-hot-zone" @mouseenter="showToolbar(); showFooter()" />
 
         <div v-if="!viewRef && !loading" class="placeholder">
           <h1>HReader</h1>
-          <p>基于 Tauri + Vue3 + foliate-js 的 EPUB 阅读器</p>
-          <button class="btn primary" @click="openDialog">选择一本 EPUB 开始阅读</button>
+          <p>基于 Tauri + Vue3 + foliate-js 的电子书阅读器</p>
+          <button class="btn primary" @click="openDialog">选择一本电子书开始阅读</button>
           <button v-if="lastPath" class="btn" @click="reopenLastBook">
             重新打开：{{ lastPath.split(/[\\/]/).pop() }}
           </button>
@@ -454,7 +673,14 @@ onBeforeUnmount(() => {
           </div>
         </transition>
 
-        <div v-if="viewRef" class="reader-footer">
+        <div v-if="viewRef" class="page-indicator">{{ pageText || percentLabel || "0.0%" }}</div>
+
+        <div
+          v-if="viewRef"
+          ref="footerEl"
+          class="reader-footer"
+          :class="{ visible: footerVisible }"
+        >
           <div class="footer-controls">
             <button
               class="tb"
@@ -663,29 +889,33 @@ onBeforeUnmount(() => {
   color: #222;
   font-family: "Segoe UI", "Microsoft YaHei", Inter, Arial, sans-serif;
 }
-.viewer-topbar {
+.topbar-corner {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 15;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 40px;
-  box-sizing: border-box;
-  padding: 0 110px 0 10px;
-  background: rgba(255, 255, 255, 0.92);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-  backdrop-filter: blur(10px);
+  top: 10px;
+  left: 12px;
+  z-index: 780;
+  max-width: 44%;
+  font-size: 13px;
+  font-weight: 500;
+  color: #6f6f6f;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   user-select: none;
   cursor: default;
+  pointer-events: auto;
+  transition: opacity 0.18s ease;
+}
+.topbar-corner.hidden {
+  opacity: 0;
+  pointer-events: none;
 }
 .topbar-title {
   max-width: 100%;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: #333;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #2b2b2b;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -707,13 +937,14 @@ onBeforeUnmount(() => {
   right: 0;
   z-index: 900;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
-  height: 40px;
+  gap: 12px;
+  height: 42px;
   box-sizing: border-box;
   padding: 0 10px;
   background: transparent;
+  border-bottom: none;
   pointer-events: none;
   user-select: none;
   opacity: 0;
@@ -725,17 +956,33 @@ onBeforeUnmount(() => {
   transform: translateY(0);
   pointer-events: none;
 }
-.toolbar.visible .tb-group,
-.toolbar.visible :deep(.window-controls) {
+.toolbar.visible .tb-left,
+.toolbar.visible .tb-center,
+.toolbar.visible .tb-right {
   pointer-events: auto;
 }
-.tb-group {
+.tb-left {
   grid-column: 1;
   justify-self: start;
   display: flex;
   align-items: center;
   gap: 2px;
   min-width: 0;
+}
+.tb-center {
+  grid-column: 2;
+  justify-self: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  pointer-events: none;
+}
+.tb-right {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-items: center;
 }
 .drag-handle {
   display: inline-flex;
@@ -751,12 +998,6 @@ onBeforeUnmount(() => {
 }
 .drag-handle:hover {
   background: rgba(0, 0, 0, 0.05);
-}
-.divider {
-  width: 1px;
-  height: 20px;
-  margin: 0 4px;
-  background: rgba(0, 0, 0, 0.1);
 }
 .tb {
   display: inline-flex;
@@ -831,51 +1072,171 @@ onBeforeUnmount(() => {
 .body {
   flex: 1;
   display: flex;
+  position: relative;
   min-height: 0;
 }
 .sidebar {
-  width: 260px;
-  flex: 0 0 260px;
-  border-right: 1px solid #e2e0d8;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 890;
+  width: 288px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: #fff;
+  border-right: 1px solid #eceae2;
+  box-shadow: 6px 0 24px rgba(60, 52, 36, 0.14);
+  overflow: hidden;
+  box-sizing: border-box;
+  transform: translateX(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1),
+    opacity 0.2s ease;
+}
+.sidebar.open {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.sb-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 52px 16px 14px;
+  border-bottom: 1px solid #f2f0e9;
+}
+.sb-cover {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 60px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #f0ede5;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+}
+.sb-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.sb-meta {
+  min-width: 0;
+}
+.sb-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #22201c;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.sb-author {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #8c8779;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sb-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px 6px;
+}
+.sb-tools-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  color: #a09a8b;
+}
+.sb-tools-count {
+  font-size: 11px;
+  color: #b3ad9e;
+}
+.toc {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px;
-  box-sizing: border-box;
+  padding: 4px 10px 20px;
+  scrollbar-width: thin;
 }
-.cover img {
-  width: 100%;
-  border-radius: 6px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+.toc::-webkit-scrollbar {
+  width: 6px;
 }
-.book-title {
-  font-size: 16px;
-  margin: 10px 0 2px;
-  line-height: 1.4;
-}
-.book-author {
-  font-size: 12px;
-  color: #777;
-  margin: 0 0 8px;
+.toc::-webkit-scrollbar-thumb {
+  background: #e3e0d6;
+  border-radius: 3px;
 }
 .toc ul {
   list-style: none;
   margin: 0;
   padding: 0;
 }
-.toc li {
-  padding: 6px 8px;
+.toc-item {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 8px 10px;
+  margin-left: calc(var(--depth, 0) * 14px);
   font-size: 13px;
-  border-radius: 4px;
+  line-height: 1.45;
+  border-radius: 7px;
   cursor: pointer;
-  line-height: 1.4;
+  color: #514c43;
+  transition: background 0.15s ease, color 0.15s ease;
 }
-.toc li:hover {
-  background: #eef2fb;
+.toc-dot {
+  flex: 0 0 4px;
+  width: 4px;
+  height: 4px;
+  margin-top: 2px;
+  border-radius: 50%;
+  background: #d8d4c8;
+}
+.toc-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toc-item.d0 {
+  font-weight: 600;
+  color: #2b2823;
+}
+.toc-item.d0 .toc-dot {
+  background: #c9c4b4;
+}
+.toc-item:hover {
+  background: #f6f4ec;
+}
+.toc-item.active {
+  background: #f1efe6;
+  color: #7a5a1e;
+  font-weight: 600;
+}
+.toc-item.active .toc-dot {
+  background: #c79a3b;
+  box-shadow: 0 0 0 2px rgba(199, 154, 59, 0.16);
 }
 .toc-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 18px;
   font-size: 12px;
-  color: #999;
+  color: #a8a294;
 }
 .viewer {
   --footer-h: 52px;
@@ -885,13 +1246,15 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: #fbfaf6;
 }
 .view-host {
   flex: 1;
   position: relative;
   min-height: 0;
-  padding-top: 40px;
+  padding-top: 42px;
   box-sizing: border-box;
+  background: #fbfaf6;
 }
 .placeholder {
   position: absolute;
@@ -915,7 +1278,11 @@ onBeforeUnmount(() => {
 }
 .reader-footer {
   --footer-h: 52px;
-  flex: 0 0 auto;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 700;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -923,6 +1290,27 @@ onBeforeUnmount(() => {
   border-top: 1px solid #e2e0d8;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(6px);
+  box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.06);
+  transform: translateY(100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+.reader-footer.visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.page-indicator {
+  position: absolute;
+  right: 14px;
+  bottom: 8px;
+  z-index: 20;
+  font-size: 12px;
+  color: #666;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
 }
 .footer-controls {
   display: flex;
@@ -1019,7 +1407,7 @@ onBeforeUnmount(() => {
 .tts-dock {
   position: absolute;
   right: 16px;
-  bottom: calc(var(--footer-h, 52px) + 68px);
+  bottom: 28px;
   z-index: 870;
   width: 340px;
   max-width: calc(100% - 32px);
@@ -1201,7 +1589,7 @@ onBeforeUnmount(() => {
 .tts-fab {
   position: absolute;
   right: 16px;
-  bottom: calc(var(--footer-h, 52px) + 12px);
+  bottom: 32px;
   z-index: 880;
   display: inline-flex;
   align-items: center;
