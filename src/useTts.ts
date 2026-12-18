@@ -9,6 +9,7 @@ import {
   currentPageIndex,
   followSentence,
   goToBlock,
+  revealBlock,
   highlightSentence,
   onPageChange,
   pageStartChunk,
@@ -45,12 +46,13 @@ const VOICES: TtsVoice[] = [
 export const ttsVoices = VOICES;
 
 const RATE_OPTIONS = [
-  { value: "-30%", label: "0.7x" },
+  { value: "-30%", label: "慢 0.7x" },
   { value: "-15%", label: "0.85x" },
   { value: "+0%", label: "1.0x" },
   { value: "+15%", label: "1.15x" },
   { value: "+30%", label: "1.3x" },
   { value: "+50%", label: "1.5x" },
+  { value: "+85%", label: "快 1.85x" },
 ];
 
 export const ttsRateOptions = RATE_OPTIONS;
@@ -62,6 +64,7 @@ export const ttsSpeaking = ref(false);
 export const ttsError = ref("");
 export const ttsCurrentText = ref("");
 export const ttsProgress = ref({ done: 0, total: 0 });
+export const ttsPlaying = ref(false);
 export const ttsReminder = ref<BlockLocation | null>(null);
 export const ttsReminderText = ref("");
 
@@ -97,11 +100,19 @@ function ensureAudio() {
   if (audio) return audio;
   audio = new Audio();
   audio.addEventListener("ended", () => {
+    ttsPlaying.value = false;
     releasePending();
     playNext();
   });
   audio.addEventListener("error", () => {
+    ttsPlaying.value = false;
     if (ttsSpeaking.value) ttsError.value = "音频播放失败";
+  });
+  audio.addEventListener("playing", () => {
+    if (ttsSpeaking.value) ttsPlaying.value = true;
+  });
+  audio.addEventListener("pause", () => {
+    ttsPlaying.value = false;
   });
   return audio;
 }
@@ -150,6 +161,7 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
   pendingAudio = { id: payload.id, url };
   const a = ensureAudio();
   a.src = url;
+  ttsPlaying.value = false;
   a.play().catch((e) => {
     console.warn("[tts] play failed", e);
     ttsError.value = String(e);
@@ -248,6 +260,7 @@ async function requestNext() {
 
 function playNext() {
   activeId = null;
+  ttsPlaying.value = false;
   requestNext();
 }
 
@@ -283,10 +296,15 @@ export async function resumeSpeak() {
   clearReminder();
   followPaused = false;
   if (ttsSpeaking.value && wantMore) {
-    if (speakingBlock && speakingBlock.isConnected) {
-      await followSentence(speakingBlock, speakingSentIndex);
-    } else if (loc) {
-      await goToBlock(loc);
+    let sent = speakingSentIndex;
+    let block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
+    if (!block && loc) {
+      block = await revealBlock(loc);
+      sent = loc.sentIndex ?? 0;
+    }
+    if (block && block.isConnected) {
+      highlightSentence(block, sent);
+      await followSentence(block, sent);
     }
     return;
   }
@@ -300,6 +318,7 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
   }
   wantMore = false;
   ttsSpeaking.value = false;
+  ttsPlaying.value = false;
   runGen += 1;
   activeId = null;
   queue = [];
@@ -366,6 +385,7 @@ export function pauseSpeak() {
   }
   wantMore = false;
   ttsSpeaking.value = false;
+  ttsPlaying.value = false;
   activeId = null;
   audio?.pause();
   invoke("tts_cancel").catch(() => {});
@@ -395,6 +415,7 @@ export async function speakFromBlock(delta: 1 | -1) {
   followPaused = false;
   wantMore = false;
   ttsSpeaking.value = false;
+  ttsPlaying.value = false;
   runGen += 1;
   if (recallTimer) {
     clearTimeout(recallTimer);
@@ -446,6 +467,7 @@ export function stopSpeak() {
   }
   wantMore = false;
   ttsSpeaking.value = false;
+  ttsPlaying.value = false;
   queue = [];
   activeId = null;
   speakingBlock = null;
@@ -521,6 +543,7 @@ export function useTts() {
     ttsError,
     ttsCurrentText,
     ttsProgress,
+    ttsPlaying,
     ttsRateOptions,
     ttsReminder,
     ttsReminderText,
