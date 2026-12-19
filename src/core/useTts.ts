@@ -12,6 +12,7 @@ import {
   holdAutoFollow,
   revealBlock,
   highlightSentence,
+  clearHighlight,
   onPageChange,
   pageStartChunk,
   chunksFrom,
@@ -561,6 +562,7 @@ export function pauseSpeak() {
   audio?.pause();
   invoke("tts_cancel").catch(() => {});
   rememberPosition(true);
+  clearHighlight();
 }
 
 export async function speakFromBlock(delta: 1 | -1) {
@@ -653,6 +655,7 @@ export function stopSpeak() {
     audio.load();
   }
   invoke("tts_cancel").catch(() => {});
+  clearHighlight();
 }
 
 export function setTtsVoice(v: string) {

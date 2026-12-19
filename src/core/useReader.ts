@@ -3,11 +3,14 @@ import type { FoliateBook, RelocateDetail, View } from "foliate-js/view.js";
 import {
   chooseEpubFile,
   clipRendererScrollbars,
+  applyRendererTheme,
   destroyView,
   formatLanguageMap,
   getRendererView,
   openEpubInTauri,
+
   readerCssFor,
+  DEFAULT_READER_STYLE,
   readCfiFromDocument,
   releaseOpenedFile,
   rendererContents,
@@ -16,6 +19,7 @@ import {
   scrollRendererTo,
   setRendererCss,
   setRendererViewProvider,
+  type ReaderStyle,
   type TocItem,
 } from "./reader";
 import { buildWindowToken } from "./windows";
@@ -61,6 +65,166 @@ export const scrollMode = ref(
 );
 
 setRendererViewProvider(() => viewRef.value as unknown as HTMLElement | null);
+
+const STYLE_KEY = "hreader:reader-style";
+
+
+
+function isDarkHex(hex: string) {
+  const s = (hex || "").replace("#", "");
+  const full = s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  return (r * 299 + g * 587 + b * 114) / 1000 < 128;
+}
+
+function readSavedStyle(): ReaderStyle {
+  try {
+    const raw = localStorage.getItem(STYLE_KEY);
+    if (!raw) return { ...DEFAULT_READER_STYLE };
+    const parsed = JSON.parse(raw) as Partial<ReaderStyle> & { pageMargin?: number };
+    const legacy = parsed.pageMargin;
+    const next: ReaderStyle = { ...DEFAULT_READER_STYLE, ...parsed };
+    if (next.marginTop === undefined) next.marginTop = legacy ?? DEFAULT_READER_STYLE.marginTop;
+    if (next.marginLeft === undefined) next.marginLeft = legacy ?? DEFAULT_READER_STYLE.marginLeft;
+    if (parsed.themeMode === undefined) next.themeMode = isDarkHex(next.background) ? "dark" : "light";
+    return next;
+  } catch {
+    return { ...DEFAULT_READER_STYLE };
+  }
+}
+
+export const readerStyle = ref<ReaderStyle>(readSavedStyle());
+
+let viewResizeObserver: ResizeObserver | null = null;
+let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+let reloadInFlight = false;
+
+function applyColumns(renderer: unknown) {
+  const el = renderer as HTMLElement | undefined | null;
+  if (!el) return;
+  if (!("render" in el)) return;
+  const st = readerStyle.value;
+  const host = (viewRef.value as unknown as HTMLElement | undefined)?.getBoundingClientRect();
+  const box = el.getBoundingClientRect();
+  const availH = host && host.height > 100 ? host.height : box.height;
+  const availW = host && host.width > 100 ? host.width : box.width;
+  const gapPct = Math.min(40, Math.max(0, (200 * st.marginLeft) / Math.max(200, availW)));
+  let changed = false;
+  const forceSet = (k: string, v: string) => {
+    if (el.getAttribute(k) === v) return;
+    el.setAttribute(k, v);
+    changed = true;
+  };
+  forceSet("max-column-count", String(scrollMode.value ? 1 : st.columns));
+  forceSet("gap", `${Math.round(gapPct * 100) / 100}%`);
+  forceSet("max-block-size", `${Math.max(200, Math.round(availH - st.marginTop * 2))}px`);
+  forceSet("margin", `${st.marginTop}px`);
+  if (!changed) return;
+  const r = el as unknown as { render?: () => void; scrollToAnchor?: unknown };
+  if (typeof r.render === "function") r.render();
+}
+
+function readDocBackground(el: HTMLElement | null | undefined): string | undefined {
+  const renderer = el as unknown as {
+    getContents?: () => { doc?: Document }[];
+  } | null;
+  const doc = renderer?.getContents?.()?.[0]?.doc;
+  if (!doc?.body || !doc.defaultView) return undefined;
+  try {
+    const bodyStyle = doc.defaultView.getComputedStyle(doc.body);
+    const hasBody = bodyStyle.backgroundColor !== "rgba(0, 0, 0, 0)"
+      || bodyStyle.backgroundImage !== "none";
+    return hasBody
+      ? bodyStyle.background
+      : doc.defaultView.getComputedStyle(doc.documentElement).background;
+  } catch {
+    return undefined;
+  }
+}
+
+function refreshRenderedBackground(el: HTMLElement | null | undefined) {
+  const renderer = el as unknown as {
+    docBackground?: string;
+    render?: () => void;
+  } | null;
+  if (!renderer) return;
+  const background = readDocBackground(el);
+  if (background) renderer.docBackground = background;
+  renderer.render?.();
+}
+
+function applyReaderStyle() {
+  if (!viewRef.value) return;
+  const css = readerCssFor(scrollMode.value, readerStyle.value);
+  setRendererCss(css);
+  const renderer = viewRef.value.renderer as unknown as {
+    setStyles?: (styles: string) => void;
+  } | null;
+  const el = renderer as unknown as HTMLElement | null;
+  applyRendererTheme(el, readerStyle.value.background);
+  applyRendererTheme(viewRef.value as unknown as HTMLElement | null, readerStyle.value.background);
+  refreshRenderedBackground(el);
+  renderer?.setStyles?.(css);
+  applyColumns(renderer);
+}
+
+
+export function setReaderStyle(patch: Partial<ReaderStyle>) {
+  readerStyle.value = { ...readerStyle.value, ...patch };
+  try {
+    localStorage.setItem(STYLE_KEY, JSON.stringify(readerStyle.value));
+  } catch {
+    /* 存储失败时忽略 */
+  }
+  applyReaderStyle();
+  scheduleReloadCurrentBook();
+}
+
+export function resetReaderStyle() {
+  readerStyle.value = { ...DEFAULT_READER_STYLE };
+  try {
+    localStorage.setItem(STYLE_KEY, JSON.stringify(readerStyle.value));
+  } catch {
+    /* 存储失败时忽略 */
+  }
+  applyReaderStyle();
+  scheduleReloadCurrentBook();
+}
+
+export function scheduleReloadCurrentBook(delay = 250) {
+  if (!viewRef.value || reloadInFlight) return;
+  if (reloadTimer) clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    void reloadCurrentBook();
+  }, delay);
+}
+
+async function reloadCurrentBook() {
+  const view = viewRef.value;
+  const host = view?.parentElement;
+  const path = lastPath.value;
+  if (!view || !host || !path || reloadInFlight) return;
+  const firstDoc = rendererDocuments()[0];
+  const cfi = firstDoc ? readCfiFromDocument(firstDoc) : null;
+  const lastLocation =
+    (view as unknown as { lastLocation?: unknown }).lastLocation ?? null;
+  reloadInFlight = true;
+  try {
+    const ok = await openBook(path, host, lastLocation);
+    if (ok && cfi) {
+      try {
+        await viewRef.value?.goTo(cfi);
+      } catch {
+        /* 定位失败时保留 lastLocation 的位置 */
+      }
+    }
+  } finally {
+    reloadInFlight = false;
+  }
+}
 
 const rememberPath = (path: string) => {
   lastPath.value = path;
@@ -316,6 +480,10 @@ function scheduleSyncActiveToc() {
 let activeToken = "";
 
 export async function closeBook() {
+  if (viewResizeObserver) {
+    viewResizeObserver.disconnect();
+    viewResizeObserver = null;
+  }
   stopWatchPageChanges();
   destroyView(viewRef.value);
   viewRef.value = null;
@@ -346,7 +514,8 @@ function applyFlow() {
   if (!renderer) return;
   const el = renderer as unknown as HTMLElement;
   el.setAttribute("flow", scrollMode.value ? "scrolled" : "paginated");
-  setRendererCss(readerCssFor(scrollMode.value));
+  applyColumns(el);
+  setRendererCss(readerCssFor(scrollMode.value, readerStyle.value));
   clipRendererScrollbars(el);
 }
 
@@ -375,7 +544,7 @@ export async function openBook(
   try {
     activeToken = token;
     const file = await openEpubInTauri(path, token);
-    const cssAtOpen = readerCssFor(scrollMode.value);
+    const cssAtOpen = readerCssFor(scrollMode.value, readerStyle.value);
 
     const view = document.createElement("foliate-view") as unknown as View;
     view.style.display = "block";
@@ -383,6 +552,13 @@ export async function openBook(
     view.style.height = "100%";
     host.appendChild(view);
     viewRef.value = view;
+
+    if (viewResizeObserver) viewResizeObserver.disconnect();
+    viewResizeObserver = new ResizeObserver(() => {
+      const r = view.renderer;
+      if (r) applyColumns(r);
+    });
+    viewResizeObserver.observe(host);
 
     view.addEventListener("relocate", onRelocate);
     await view.open(file);
@@ -395,6 +571,8 @@ export async function openBook(
       scrollMode.value ? "scrolled" : "paginated",
     );
     initialRenderer.setStyles?.(cssAtOpen);
+    applyRendererTheme(view as unknown as HTMLElement | null, readerStyle.value.background);
+    applyColumns(initialRenderer);
 
     if (view.isFixedLayout) error.value = "该书籍为固定版式（暂未渲染）";
     else applyFlow();
@@ -415,6 +593,7 @@ export async function openBook(
     await view.init({ lastLocation });
     watchPageChanges();
     rememberPath(path);
+
     return true;
   } catch (e) {
     error.value = String(e);

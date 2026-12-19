@@ -1,4 +1,4 @@
-﻿﻿<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -18,11 +18,13 @@ import {
   SkipForward,
   Square,
   TriangleAlert,
+  Type,
   Volume2,
 } from "lucide-vue-next";
 import WindowControls from "./components/WindowControls.vue";
 import { useTts } from "./core/useTts";
-import { rendererDocuments } from "./core/reader";
+import { rendererDocuments, READER_FONT_FAMILIES } from "./core/reader";
+import { loadSystemFonts, type SystemFontEntry } from "./core/fonts";
 import { touchBook, setBookCover, setBookProgress, setBookMeta } from "./core/useLibrary";
 import {
   bookInfo,
@@ -47,6 +49,10 @@ import {
   hasNextSection,
   hasPrevSection,
   pagePair,
+  readerStyle,
+  setReaderStyle,
+  resetReaderStyle,
+  clearHighlight,
 } from "./core/useReader";
 import { buildWindowToken, destroyCurrentWindow, readerBookParams } from "./core/windows";
 
@@ -113,6 +119,333 @@ function onTtsToggle() {
 const toolbarVisible = ref(false);
 const toolbarPinned = ref(false);
 const footerVisible = ref(false);
+const stylePanelOpen = ref(false);
+const styleTab = ref<"theme" | "layout">("theme");
+
+interface ThemeItem {
+  id: string;
+  label: string;
+  value: string;
+  fg: string;
+  darkBg: string;
+  darkFg: string;
+  primary: string;
+  darkPrimary: string;
+  custom?: boolean;
+}
+
+const BACKGROUNDS: ThemeItem[] = [
+  { id: 'default', label: '默认', value: '#ffffff', fg: '#171717', darkBg: '#222222', darkFg: '#e0e0e0', primary: '#0066cc', darkPrimary: '#77bbee' },
+  { id: 'gray', label: '素雅', value: '#e0e0e0', fg: '#222222', darkBg: '#444444', darkFg: '#c6c6c6', primary: '#4488cc', darkPrimary: '#88ccee' },
+  { id: 'sepia', label: '旧韵', value: '#f1e8d0', fg: '#5b4636', darkBg: '#342e25', darkFg: '#ffd595', primary: '#008b8b', darkPrimary: '#48d1cc' },
+  { id: 'grass', label: '青草', value: '#d7dbbd', fg: '#232c16', darkBg: '#333627', darkFg: '#d8deba', primary: '#177b4d', darkPrimary: '#a6d608' },
+  { id: 'cherry', label: '樱粉', value: '#f0d1d5', fg: '#4e1609', darkBg: '#462f32', darkFg: '#e5c4c8', primary: '#de3838', darkPrimary: '#ff646e' },
+  { id: 'sky', label: '天青', value: '#cedef5', fg: '#262d48', darkBg: '#282e47', darkFg: '#babee1', primary: '#2d53e5', darkPrimary: '#ff646e' },
+  { id: 'solarized', label: '日光', value: '#fdf6e3', fg: '#586e75', darkBg: '#002b36', darkFg: '#93a1a1', primary: '#268bd2', darkPrimary: '#268bd2' },
+  { id: 'gruvbox', label: '暖橘', value: '#fbf1c7', fg: '#3c3836', darkBg: '#282828', darkFg: '#ebdbb2', primary: '#076678', darkPrimary: '#83a598' },
+  { id: 'nord', label: '极光', value: '#eceff4', fg: '#2e3440', darkBg: '#2e3440', darkFg: '#d8dee9', primary: '#5e81ac', darkPrimary: '#88c0d0' },
+  { id: 'contrast', label: '对比', value: '#ffffff', fg: '#000000', darkBg: '#000000', darkFg: '#ffffff', primary: '#4488cc', darkPrimary: '#88ccee' },
+  { id: 'sunset', label: '日落', value: '#fff7f0', fg: '#423126', darkBg: '#3c2b25', darkFg: '#f6e1d7', primary: '#fe6b64', darkPrimary: '#ff9c94' },
+];
+
+const CUSTOM_THEME_KEY = "hreader:custom-theme";
+
+interface CustomTheme {
+  name: string;
+  value: string;
+  fg: string;
+  darkBg: string;
+  darkFg: string;
+  primary: string;
+  darkPrimary: string;
+}
+
+function readCustomTheme(): CustomTheme | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_THEME_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as Partial<CustomTheme>;
+    if (!p.value || !p.fg) return null;
+    return {
+      name: p.name || "自定义",
+      value: p.value,
+      fg: p.fg,
+      darkBg: p.darkBg || "#222222",
+      darkFg: p.darkFg || "#e0e0e0",
+      primary: p.primary || "#0066cc",
+      darkPrimary: p.darkPrimary || "#77bbee",
+    };
+  } catch {
+    return null;
+  }
+}
+
+const customTheme = ref<CustomTheme | null>(readCustomTheme());
+
+const allThemes = computed<ThemeItem[]>(() => {
+  const base = BACKGROUNDS.slice();
+  const c = customTheme.value;
+  if (c) {
+    base.push({
+      id: "custom",
+      label: c.name,
+      value: c.value,
+      fg: c.fg,
+      darkBg: c.darkBg,
+      darkFg: c.darkFg,
+      primary: c.primary,
+      darkPrimary: c.darkPrimary,
+      custom: true,
+    });
+  }
+  return base;
+});
+
+const customEditorOpen = ref(false);
+const customDraft = ref({
+  name: "自定义",
+  value: "#fbfaf6",
+  fg: "#2b2b2b",
+  darkBg: "#222222",
+  darkFg: "#e0e0e0",
+});
+
+function openCustomEditor() {
+  const cur = customTheme.value;
+  customDraft.value = {
+    name: cur?.name ?? "自定义",
+    value: cur?.value ?? readerStyle.value.background,
+    fg: cur?.fg ?? readerStyle.value.fontColor,
+    darkBg: cur?.darkBg ?? "#222222",
+    darkFg: cur?.darkFg ?? "#e0e0e0",
+  };
+  customEditorOpen.value = true;
+}
+
+function saveCustomTheme() {
+  const d = customDraft.value;
+  const theme: CustomTheme = {
+    name: d.name.trim() || "自定义",
+    value: d.value,
+    fg: d.fg,
+    darkBg: d.darkBg,
+    darkFg: d.darkFg,
+    primary: customTheme.value?.primary ?? "#0066cc",
+    darkPrimary: customTheme.value?.darkPrimary ?? "#77bbee",
+  };
+  customTheme.value = theme;
+  localStorage.setItem(CUSTOM_THEME_KEY, JSON.stringify(theme));
+  customEditorOpen.value = false;
+  const item = allThemes.value.find((t) => t.id === "custom");
+  if (item) applyBackground(item);
+}
+
+function removeCustomTheme() {
+  customTheme.value = null;
+  localStorage.removeItem(CUSTOM_THEME_KEY);
+  customEditorOpen.value = false;
+}
+
+
+const BASE_FONTS: { label: string; value: string; desc: string }[] = [
+  { label: "系统默认", value: `"${READER_FONT_FAMILIES.sans}", "Segoe UI", "Microsoft YaHei", sans-serif`, desc: "Aa" },
+  { label: "衬线", value: `"${READER_FONT_FAMILIES.serif}", Georgia, "Songti SC", "SimSun", serif`, desc: "Aa" },
+  { label: "宋体", value: `"${READER_FONT_FAMILIES.songti}", "SimSun", "Songti SC", serif`, desc: "宋" },
+  { label: "黑体", value: `"${READER_FONT_FAMILIES.heiti}", "Microsoft YaHei", "PingFang SC", sans-serif`, desc: "黑" },
+  { label: "楷体", value: `"${READER_FONT_FAMILIES.kaiti}", "KaiTi", "STKaiti", serif`, desc: "楷" },
+  { label: "等宽", value: `"${READER_FONT_FAMILIES.mono}", "Consolas", "Menlo", monospace`, desc: "等" },
+];
+
+const systemFonts = ref<SystemFontEntry[]>([]);
+const fontsLoading = ref(false);
+
+const currentFontValue = computed(() => {
+  const cur = readerStyle.value.fontFamily;
+  const inBase = BASE_FONTS.some((f) => f.value === cur);
+  if (inBase) return cur;
+  const hit = systemFonts.value.find((f) => f.value === cur);
+  return hit ? hit.value : cur;
+});
+const currentFontLabel = computed(() => {
+  const cur = readerStyle.value.fontFamily;
+  const base = BASE_FONTS.find((f) => f.value === cur);
+  if (base) return base.label;
+  const sys = systemFonts.value.find((f) => f.value === cur);
+  return sys ? sys.label : "选择字体";
+});
+
+function onFontSelectChange(e: Event) {
+  const v = (e.target as HTMLSelectElement).value;
+  if (!v) return;
+  setReaderStyle({ fontFamily: v });
+}
+
+function toggleStylePanel() {
+  stylePanelOpen.value = !stylePanelOpen.value;
+  if (stylePanelOpen.value) refreshSystemFonts();
+}
+
+async function refreshSystemFonts() {
+  fontsLoading.value = true;
+  try {
+    systemFonts.value = await loadSystemFonts();
+  } finally {
+    fontsLoading.value = false;
+  }
+}
+
+const FONT_SIZES = [80, 90, 100, 115, 130, 150, 175, 200];
+const LINE_HEIGHTS = [
+  { label: "紧凑", value: 1.4 },
+  { label: "标准", value: 1.7 },
+  { label: "宽松", value: 2 },
+];
+const LETTER_SPACINGS = [
+  { label: "标准", value: 0 },
+  { label: "微宽", value: 0.5 },
+  { label: "较宽", value: 1 },
+  { label: "宽松", value: 1.8 },
+];
+const PARA_SPACINGS = [
+  { label: "紧凑", value: 0.2 },
+  { label: "标准", value: 0.6 },
+  { label: "宽松", value: 1 },
+];
+const INDENTS = [
+  { label: "无缩进", value: 0 },
+  { label: "1 字", value: 1 },
+  { label: "2 字", value: 2 },
+];
+const COLUMNS = [
+  { label: "单列", value: 1 },
+  { label: "双列", value: 2 },
+];
+
+const MARGIN_VERTICAL = [
+  { label: "紧凑", value: 24 },
+  { label: "适中", value: 48 },
+  { label: "宽松", value: 72 },
+  { label: "很宽", value: 96 },
+];
+
+const MARGIN_HORIZONTAL = [
+  { label: "紧凑", value: 20 },
+  { label: "适中", value: 40 },
+  { label: "宽松", value: 64 },
+  { label: "很宽", value: 88 },
+];
+
+function applyFontSize(percent: number) {
+  setReaderStyle({ fontSize: percent });
+}
+
+function stepFontSize(dir: number) {
+  const cur = readerStyle.value.fontSize;
+  const exact = FONT_SIZES.indexOf(cur);
+  let next: number;
+  if (exact >= 0) {
+    next = FONT_SIZES[Math.min(FONT_SIZES.length - 1, Math.max(0, exact + dir))];
+  } else {
+    const lower = FONT_SIZES.filter((v) => v < cur);
+    const upper = FONT_SIZES.filter((v) => v > cur);
+    next = dir > 0 ? (upper[0] ?? FONT_SIZES[FONT_SIZES.length - 1]) : (lower[lower.length - 1] ?? FONT_SIZES[0]);
+  }
+  applyFontSize(next);
+}
+
+const systemPrefersDark = ref(false);
+let systemDarkQuery: MediaQueryList | null = null;
+
+function syncSystemPrefersDark() {
+  systemPrefersDark.value = !!systemDarkQuery?.matches;
+}
+
+onMounted(() => {
+  systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  syncSystemPrefersDark();
+  systemDarkQuery.addEventListener("change", syncSystemPrefersDark);
+});
+
+onBeforeUnmount(() => {
+  systemDarkQuery?.removeEventListener("change", syncSystemPrefersDark);
+});
+
+const resolvedDark = computed(() => {
+  const mode = readerStyle.value.themeMode;
+  if (mode === "dark") return true;
+  if (mode === "light") return false;
+  return systemPrefersDark.value;
+});
+
+const activeTheme = computed(() => {
+  const bg = readerStyle.value.background.toLowerCase();
+  return allThemes.value.find(
+    (b) => b.value.toLowerCase() === bg || b.darkBg.toLowerCase() === bg,
+  );
+});
+
+const themeForMode = (item: ThemeItem) =>
+  resolvedDark.value
+    ? { background: item.darkBg, fontColor: item.darkFg }
+    : { background: item.value, fontColor: item.fg };
+
+const accentForMode = (item?: ThemeItem) =>
+  resolvedDark.value ? item?.darkPrimary : item?.primary;
+
+function applyBackground(item: ThemeItem) {
+  setReaderStyle(themeForMode(item));
+}
+
+function setThemeMode(mode: "light" | "dark" | "system") {
+  const cur = activeTheme.value ?? allThemes.value[0];
+  const next = mode === "dark" || (mode === "system" && systemPrefersDark.value);
+  const colors = next
+    ? { background: cur.darkBg, fontColor: cur.darkFg }
+    : { background: cur.value, fontColor: cur.fg };
+  setReaderStyle({ themeMode: mode, ...colors });
+}
+
+function isThemeActive(item: ThemeItem) {
+  return activeTheme.value?.id === item.id;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const s = hex.replace("#", "");
+  const full = s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return `rgba(0,0,0,${alpha})`;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+const isDarkTheme = resolvedDark;
+
+const themeVars = computed(() => {
+  const bg = readerStyle.value.background;
+  const dark = isDarkTheme.value;
+  const accent = accentForMode(activeTheme.value) ?? (dark ? "#a9c8ff" : "#2f6feb");
+  return {
+    "--ui-bg": bg,
+    "--ui-fg": dark ? "#e6e6e4" : "#3a3a3a",
+    "--ui-fg-strong": dark ? "#f5f5f3" : "#1e1e1e",
+    "--ui-fg-muted": dark ? "#9a9a98" : "#6f6f6f",
+    "--ui-hover": dark ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.05)",
+    "--ui-active-bg": hexToRgba(accent, dark ? 0.2 : 0.12),
+    "--ui-active-border": hexToRgba(accent, dark ? 0.55 : 0.45),
+    "--ui-active-fg": accent,
+    "--ui-panel": dark ? "rgba(40, 43, 48, 0.97)" : "rgba(250, 250, 248, 0.97)",
+    "--ui-panel-fg": dark ? "#e8e8e6" : "#2b2b2b",
+    "--ui-border": dark ? "rgba(255, 255, 255, 0.14)" : "#dcdad2",
+    "--ui-input-bg": dark ? "rgba(255, 255, 255, 0.08)" : "#ffffff",
+    "--ui-sep": dark ? "rgba(255, 255, 255, 0.16)" : "#e2e0d8",
+    "--ui-shadow": hexToRgba(bg, dark ? 0.5 : 0.16),
+    "--ui-pill": hexToRgba(bg, 0.85),
+  } as Record<string, string>;
+});
+
+const viewerBackground = computed(() => readerStyle.value.background);
+
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 let footerHideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -229,13 +562,35 @@ function onWindowBlur() {
 const listeningDocs = new Set<Document>();
 
 function onReaderPointerDown(e?: Event) {
-  if (!showSidebar.value) return;
   const target = e?.target as Node | null;
-  if (target && sidebarEl.value?.contains(target)) return;
   const path = e?.composedPath?.() ?? [];
-  if (path.some((n) => n instanceof Element && n.classList.contains("tb"))) return;
-  showSidebar.value = false;
+  const inSidebar = !!(target && sidebarEl.value?.contains(target));
+  const inControl = path.some(
+    (n) => Boolean((n as Element)?.closest?.(".tb, .style-panel, .tts-dock, .tts-reminder, .tts-voice-panel")),
+  );
+  if (inSidebar) {
+    if (showSidebar.value) showSidebar.value = false;
+    return;
+  }
+  if (inControl) return;
+  if (showSidebar.value) showSidebar.value = false;
+  if (stylePanelOpen.value) stylePanelOpen.value = false;
+  if (ttsPanelOpen.value) {
+    ttsVoiceOpen.value = false;
+    ttsErrorOpen.value = false;
+    if (ttsSpeaking.value) ttsPanelOpen.value = false;
+  }
+  const viewer = viewerEl.value;
+  const ownerDoc = target ? target.ownerDocument : null;
+  const fromDoc = !!ownerDoc && rendererDocuments().includes(ownerDoc);
+  const inViewer = fromDoc || !!(target && viewer?.contains(target)) || path.some(
+    (n) => n === viewer,
+  );
+  if (!inViewer) return;
+  const hl = target && (target as Element).closest?.(".hr-hl-now");
+  if (!hl && !ttsSpeaking.value) clearHighlight();
 }
+
 
 function bindReaderEvents(doc: Document | null) {
   if (!doc || listeningDocs.has(doc)) return;
@@ -537,7 +892,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ dark: isDarkTheme }" :style="themeVars">
     <div class="body">
       <aside v-if="viewRef" ref="sidebarEl" class="sidebar" :class="{ open: showSidebar }">
         <header class="sb-head">
@@ -571,7 +926,12 @@ onBeforeUnmount(() => {
         <p v-else class="toc-empty">本书没有目录信息</p>
       </aside>
 
-      <main ref="viewerEl" class="viewer" @pointerdown="onReaderPointerDown">
+      <main
+        ref="viewerEl"
+        class="viewer"
+        :style="{ background: viewerBackground }"
+        @pointerdown="onReaderPointerDown"
+      >
         <div
           class="topbar-corner"
           :class="{ hidden: toolbarVisible }"
@@ -617,6 +977,16 @@ onBeforeUnmount(() => {
               @click="setScrollMode(!scrollMode)"
             >
               <ScrollText :size="23" />
+            </button>
+            <button
+              class="tb"
+              :class="{ active: stylePanelOpen }"
+              :disabled="!viewRef"
+              :title="stylePanelOpen ? '收起阅读样式' : '阅读样式'"
+              :aria-label="stylePanelOpen ? '收起阅读样式' : '阅读样式'"
+              @click="toggleStylePanel"
+            >
+              <Type :size="23" />
             </button>
             <button
               class="tb"
@@ -744,6 +1114,220 @@ onBeforeUnmount(() => {
         </div>
 
         <transition name="tts-slide">
+          <div v-if="stylePanelOpen && viewRef" class="style-panel" @click.stop>
+            <div class="sp-head">
+              <div class="sp-tabs">
+                <button
+                  class="sp-tab"
+                  :class="{ active: styleTab === 'theme' }"
+                  @click="styleTab = 'theme'"
+                >主题</button>
+                <button
+                  class="sp-tab"
+                  :class="{ active: styleTab === 'layout' }"
+                  @click="styleTab = 'layout'"
+                >排版</button>
+              </div>
+              <button class="sp-reset" title="恢复默认" @click="resetReaderStyle()">恢复默认</button>
+            </div>
+
+            <div v-if="styleTab === 'theme'" class="sp-body">
+              <div class="sp-row">
+                <span class="sp-label">模式</span>
+                <div class="sp-seg">
+                  <button class="sp-seg-btn" :class="{ active: readerStyle.themeMode === 'light' }" @click="setThemeMode('light')">白天</button>
+                  <button class="sp-seg-btn" :class="{ active: readerStyle.themeMode === 'dark' }" @click="setThemeMode('dark')">夜间</button>
+                  <button class="sp-seg-btn" :class="{ active: readerStyle.themeMode === 'system' }" @click="setThemeMode('system')">跟随</button>
+                </div>
+              </div>
+
+              <div class="sp-row sp-row-themes">
+                <span class="sp-label">主题</span>
+                <div class="sp-themes">
+                  <button
+                    v-for="b in allThemes"
+                    :key="b.id"
+                    class="sp-theme-card"
+                    :class="{ active: isThemeActive(b) }"
+                    :style="{ background: resolvedDark ? b.darkBg : b.value, color: resolvedDark ? b.darkFg : b.fg }"
+                    @click="applyBackground(b)"
+                  >
+                    <span class="sp-theme-aa">Aa</span>
+                    <span class="sp-theme-name">{{ b.label }}</span>
+                  </button>
+                  <button class="sp-theme-card sp-theme-add" @click="openCustomEditor">
+                    <span class="sp-theme-plus">＋</span>
+                    <span class="sp-theme-name">自定义</span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="customEditorOpen" class="sp-custom" @click.stop>
+                <div class="sp-custom-head">
+                  <span>自定义主题</span>
+                  <button class="sp-custom-close" @click="customEditorOpen = false">×</button>
+                </div>
+                <label class="sp-custom-row">
+                  <span>名称</span>
+                  <input v-model="customDraft.name" class="sp-custom-input" maxlength="8" />
+                </label>
+                <label class="sp-custom-row">
+                  <span>白天背景</span>
+                  <input v-model="customDraft.value" type="color" class="sp-custom-color" />
+                </label>
+                <label class="sp-custom-row">
+                  <span>白天文字</span>
+                  <input v-model="customDraft.fg" type="color" class="sp-custom-color" />
+                </label>
+                <label class="sp-custom-row">
+                  <span>夜间背景</span>
+                  <input v-model="customDraft.darkBg" type="color" class="sp-custom-color" />
+                </label>
+                <label class="sp-custom-row">
+                  <span>夜间文字</span>
+                  <input v-model="customDraft.darkFg" type="color" class="sp-custom-color" />
+                </label>
+                <div class="sp-custom-actions">
+                  <button v-if="customTheme" class="sp-custom-btn danger" @click="removeCustomTheme">删除</button>
+                  <button class="sp-custom-btn" @click="customEditorOpen = false">取消</button>
+                  <button class="sp-custom-btn primary" @click="saveCustomTheme">保存</button>
+                </div>
+              </div>
+            </div>
+
+            <div v-else class="sp-body">
+              <div class="sp-row sp-row-fonts">
+                <span class="sp-label">字体</span>
+                <select
+                  class="sp-select"
+                  :value="currentFontValue"
+                  :disabled="fontsLoading"
+                  @change="onFontSelectChange"
+                >
+                  <option value="" disabled>{{ fontsLoading ? "读取中…" : currentFontLabel }}</option>
+                  <optgroup label="常用">
+                    <option v-for="f in BASE_FONTS" :key="f.label" :value="f.value">{{ f.label }}</option>
+                  </optgroup>
+                  <optgroup v-if="!fontsLoading && !systemFonts.length" label="系统字体">
+                    <option value="" disabled>未检测到可用系统字体</option>
+                  </optgroup>
+                  <optgroup v-else label="系统字体">
+                    <option v-for="f in systemFonts" :key="f.value" :value="f.value">{{ f.label }}</option>
+                  </optgroup>
+                </select>
+              </div>
+              <div class="sp-row">
+                <span class="sp-label">字号</span>
+                <div class="sp-seg">
+                  <button class="sp-step" title="缩小字号" @click="stepFontSize(-1)">A−</button>
+                  <span class="sp-value">{{ readerStyle.fontSize }}%</span>
+                  <button class="sp-step" title="放大字号" @click="stepFontSize(1)">A+</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">行距</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="lh in LINE_HEIGHTS"
+                    :key="lh.value"
+                    class="sp-seg-btn"
+                    :class="{ active: Math.abs(readerStyle.lineHeight - lh.value) < 0.01 }"
+                    @click="setReaderStyle({ lineHeight: lh.value })"
+                  >{{ lh.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">字重</span>
+                <div class="sp-seg">
+                  <button class="sp-seg-btn" :class="{ active: readerStyle.fontWeight <= 400 }" @click="setReaderStyle({ fontWeight: 400 })">常规</button>
+                  <button class="sp-seg-btn" :class="{ active: readerStyle.fontWeight >= 500 }" @click="setReaderStyle({ fontWeight: 500 })">粗体</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">字间距</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="ls in LETTER_SPACINGS"
+                    :key="ls.value"
+                    class="sp-seg-btn sp-seg-sm"
+                    :class="{ active: Math.abs(readerStyle.letterSpacing - ls.value) < 0.01 }"
+                    @click="setReaderStyle({ letterSpacing: ls.value })"
+                  >{{ ls.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">段间距</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="ps in PARA_SPACINGS"
+                    :key="ps.value"
+                    class="sp-seg-btn"
+                    :class="{ active: Math.abs(readerStyle.paragraphSpacing - ps.value) < 0.01 }"
+                    @click="setReaderStyle({ paragraphSpacing: ps.value })"
+                  >{{ ps.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">缩进</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="ind in INDENTS"
+                    :key="ind.value"
+                    class="sp-seg-btn"
+                    :class="{ active: readerStyle.textIndent === ind.value }"
+                    @click="setReaderStyle({ textIndent: ind.value })"
+                  >{{ ind.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">分栏</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="c in COLUMNS"
+                    :key="c.value"
+                    class="sp-seg-btn"
+                    :class="{ active: readerStyle.columns === c.value }"
+                    @click="setReaderStyle({ columns: c.value })"
+                  >{{ c.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">上下边距</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="m in MARGIN_VERTICAL"
+                    :key="m.value"
+                    class="sp-seg-btn"
+                    :class="{ active: readerStyle.marginTop === m.value }"
+                    @click="setReaderStyle({ marginTop: m.value })"
+                  >{{ m.label }}</button>
+                </div>
+              </div>
+
+              <div class="sp-row">
+                <span class="sp-label">左右边距</span>
+                <div class="sp-seg">
+                  <button
+                    v-for="m in MARGIN_HORIZONTAL"
+                    :key="m.value"
+                    class="sp-seg-btn"
+                    :class="{ active: readerStyle.marginLeft === m.value }"
+                    @click="setReaderStyle({ marginLeft: m.value })"
+                  >{{ m.label }}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </transition>
+
+        <transition name="tts-slide">
           <div v-if="ttsPanelOpen && viewRef" class="tts-dock">
             <div
               class="tts-bar tts-bar-rate"
@@ -861,7 +1445,7 @@ onBeforeUnmount(() => {
         </transition>
 
         <button
-          v-if="viewRef && ttsPanelOpen"
+          v-if="viewRef && (ttsPanelOpen || ttsSpeaking)"
           class="tts-fab"
           :class="{ speaking: ttsPlaying, paused: !ttsPlaying }"
           :title="ttsPanelOpen ? '收起朗读控制' : '朗读'"
@@ -886,9 +1470,13 @@ onBeforeUnmount(() => {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
-  background: #f2f1ed;
-  color: #222;
+  background: var(--ui-bg, #f2f1ed);
+  color: var(--ui-fg, #222);
   font-family: "Segoe UI", "Microsoft YaHei", Inter, Arial, sans-serif;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+.app.dark {
+  color-scheme: dark;
 }
 .topbar-corner {
   position: absolute;
@@ -898,14 +1486,14 @@ onBeforeUnmount(() => {
   max-width: 44%;
   font-size: 16px;
   font-weight: 700;
-  color: #6f6f6f;
+  color: var(--ui-fg-muted, #6f6f6f);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   user-select: none;
   cursor: default;
   pointer-events: auto;
-  transition: opacity 0.18s ease;
+  transition: opacity 0.18s ease, color 0.2s ease;
 }
 .topbar-corner.hidden {
   opacity: 0;
@@ -916,7 +1504,7 @@ onBeforeUnmount(() => {
   font-size: 20px;
   font-weight: 700;
   letter-spacing: 0.01em;
-  color: #2b2b2b;
+  color: var(--ui-fg-strong, #2b2b2b);
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -994,11 +1582,11 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   font-size: 16px;
   font-weight: 600;
-  color: #3a3a3a;
+  color: var(--ui-fg, #3a3a3a);
   cursor: grab;
 }
 .drag-handle:hover {
-  background: rgba(0, 0, 0, 0.05);
+  background: var(--ui-hover, rgba(0, 0, 0, 0.05));
 }
 .tb {
   display: inline-flex;
@@ -1010,25 +1598,25 @@ onBeforeUnmount(() => {
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
-  color: #3a3a3a;
+  color: var(--ui-fg, #3a3a3a);
   font-weight: 700;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
 }
 .tb:hover:not(:disabled) {
-  background: #eceded;
+  background: var(--ui-hover, #eceded);
 }
 .tb:disabled {
   opacity: 0.35;
   cursor: default;
 }
 .tb.active {
-  background: #e7effd;
-  border-color: #c3d5f6;
-  color: #2f6feb;
+  background: var(--ui-active-bg, #e7effd);
+  border-color: var(--ui-active-border, #c3d5f6);
+  color: var(--ui-active-fg, #2f6feb);
 }
 .tb.active:hover:not(:disabled) {
-  background: #dce7fc;
+  background: var(--ui-active-bg, #dce7fc);
 }
 .progress {
   flex: 1;
@@ -1039,7 +1627,7 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   background: transparent;
   cursor: pointer;
-  accent-color: #1a1a1a;
+  accent-color: var(--ui-fg-strong, #1a1a1a);
 }
 .btn {
   padding: 6px 12px;
@@ -1098,8 +1686,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #fff;
-  border-right: 1px solid #eceae2;
+  background: var(--ui-panel, #fff);
+  border-right: 1px solid var(--ui-border, #eceae2);
   box-shadow: 6px 0 24px rgba(60, 52, 36, 0.14);
   overflow: hidden;
   box-sizing: border-box;
@@ -1108,7 +1696,8 @@ onBeforeUnmount(() => {
   pointer-events: none;
   transition:
     transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1),
-    opacity 0.2s ease;
+    opacity 0.2s ease,
+    background 0.2s ease;
 }
 .sidebar.open {
   transform: translateX(0);
@@ -1120,7 +1709,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   padding: 52px 16px 14px;
-  border-bottom: 1px solid #f2f0e9;
+  border-bottom: 1px solid var(--ui-border, #f2f0e9);
 }
 .sb-cover {
   flex: 0 0 44px;
@@ -1145,7 +1734,7 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 600;
   line-height: 1.4;
-  color: #22201c;
+  color: var(--ui-fg-strong, #22201c);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -1154,7 +1743,7 @@ onBeforeUnmount(() => {
 .sb-author {
   margin: 4px 0 0;
   font-size: 12px;
-  color: #8c8779;
+  color: var(--ui-fg-muted, #8c8779);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1169,11 +1758,11 @@ onBeforeUnmount(() => {
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.18em;
-  color: #a09a8b;
+  color: var(--ui-fg-muted, #a09a8b);
 }
 .sb-tools-count {
   font-size: 11px;
-  color: #b3ad9e;
+  color: var(--ui-fg-muted, #b3ad9e);
 }
 .toc {
   flex: 1;
@@ -1205,7 +1794,7 @@ onBeforeUnmount(() => {
   line-height: 1.45;
   border-radius: 7px;
   cursor: pointer;
-  color: #514c43;
+  color: var(--ui-fg, #514c43);
   transition: background 0.15s ease, color 0.15s ease;
 }
 .toc-dot {
@@ -1214,7 +1803,8 @@ onBeforeUnmount(() => {
   height: 4px;
   margin-top: 2px;
   border-radius: 50%;
-  background: #d8d4c8;
+  background: var(--ui-fg-muted, #d8d4c8);
+  opacity: 0.6;
 }
 .toc-label {
   min-width: 0;
@@ -1224,21 +1814,21 @@ onBeforeUnmount(() => {
 }
 .toc-item.d0 {
   font-weight: 600;
-  color: #2b2823;
+  color: var(--ui-fg-strong, #2b2823);
 }
 .toc-item.d0 .toc-dot {
-  background: #c9c4b4;
+  background: var(--ui-fg-muted, #c9c4b4);
 }
 .toc-item:hover {
-  background: #f6f4ec;
+  background: var(--ui-hover, #f6f4ec);
 }
 .toc-item.active {
-  background: #f1efe6;
-  color: #7a5a1e;
+  background: var(--ui-active-bg, #f1efe6);
+  color: var(--ui-active-fg, #7a5a1e);
   font-weight: 600;
 }
 .toc-item.active .toc-dot {
-  background: #c79a3b;
+  background: var(--ui-active-fg, #c79a3b);
   box-shadow: 0 0 0 2px rgba(199, 154, 59, 0.16);
 }
 .toc-empty {
@@ -1249,7 +1839,7 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 18px;
   font-size: 12px;
-  color: #a8a294;
+  color: var(--ui-fg-muted, #a8a294);
 }
 .viewer {
   flex: 1;
@@ -1258,7 +1848,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #fbfaf6;
+  background: var(--ui-bg, #fbfaf6);
+  transition: background 0.2s ease;
 }
 .view-host {
   flex: 1;
@@ -1266,7 +1857,8 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding-top: 0;
   box-sizing: border-box;
-  background: #fbfaf6;
+  background: var(--hreader-page-bg, transparent);
+  transition: background 0.15s ease;
 }
 .placeholder {
   position: absolute;
@@ -1276,7 +1868,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  color: #555;
+  color: var(--ui-fg-muted, #555);
   z-index: 1;
   pointer-events: none;
 }
@@ -1286,7 +1878,7 @@ onBeforeUnmount(() => {
 .placeholder h1 {
   margin: 0;
   font-size: 26px;
-  color: #333;
+  color: var(--ui-fg-strong, #333);
 }
 .reader-footer {
   position: absolute;
@@ -1348,16 +1940,16 @@ onBeforeUnmount(() => {
   z-index: 20;
   padding: 2px 6px;
   border-radius: 4px;
-  background: rgba(251, 250, 246, 0.85);
+  background: var(--ui-pill, rgba(251, 250, 246, 0.85));
   font-size: 14px;
   font-weight: 700;
-  color: #333;
+  color: var(--ui-fg, #333);
   letter-spacing: 0.02em;
   font-variant-numeric: tabular-nums;
   user-select: none;
   pointer-events: none;
   opacity: 1;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.2s ease, background 0.2s ease, color 0.2s ease;
 }
 .page-indicator.hidden {
   opacity: 0;
@@ -1368,7 +1960,7 @@ onBeforeUnmount(() => {
   padding: 0 4px;
   font-size: 15px;
   font-weight: 700;
-  color: #3a3a3a;
+  color: var(--ui-fg, #3a3a3a);
   text-align: center;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1395,7 +1987,7 @@ onBeforeUnmount(() => {
 .footer-sep {
   width: 1px;
   height: 22px;
-  background: #e2e0d8;
+  background: var(--ui-sep, #e2e0d8);
   margin: 0 4px;
 }
 .tts-reminder {
@@ -1410,41 +2002,339 @@ onBeforeUnmount(() => {
   max-width: min(420px, calc(100% - 32px));
   box-sizing: border-box;
   padding: 5px 6px 5px 12px;
-  border: 1px solid #cfe0d0;
+  border: 1px solid var(--ui-border, #cfe0d0);
   border-radius: 999px;
-  background: rgba(237, 246, 238, 0.96);
+  background: var(--ui-panel, rgba(237, 246, 238, 0.96));
   backdrop-filter: blur(8px);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 4px 14px var(--ui-shadow, rgba(0, 0, 0, 0.1));
 }
 .tts-reminder-text {
   flex: 0 1 auto;
   min-width: 0;
   font-size: 12px;
-  color: #3a6b46;
+  color: var(--ui-fg, #3a6b46);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .tts-reminder-snippet {
-  color: #5a7a62;
+  color: var(--ui-fg-muted, #5a7a62);
 }
 .tb-back {
   width: auto;
   gap: 4px;
   padding: 0 8px;
-  border-color: #bfd8c1;
-  background: #fff;
-  color: #2f7a3f;
+  border-color: var(--ui-border, #bfd8c1);
+  background: var(--ui-input-bg, #fff);
+  color: var(--ui-active-fg, #2f7a3f);
   font-weight: 700;
   white-space: nowrap;
 }
 .tb-back:hover:not(:disabled) {
-  background: #e2f1e3;
+  background: var(--ui-hover, #e2f1e3);
 }
 .tb-text {
   font-size: 14px;
   font-weight: 700;
   line-height: 1;
+}
+.style-panel {
+  position: absolute;
+  top: 58px;
+  left: 12px;
+  z-index: 890;
+  width: 316px;
+  max-height: calc(100vh - 82px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 12px 14px 14px;
+  border-radius: 14px;
+  background: var(--ui-panel, rgba(250, 250, 248, 0.97));
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px var(--ui-shadow, rgba(0, 0, 0, 0.16)), 0 1px 2px rgba(0, 0, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: none;
+  transition: background 0.2s ease;
+}
+.sp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.sp-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--ui-hover, rgba(0, 0, 0, 0.05));
+}
+.sp-tab {
+  padding: 4px 14px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ui-fg-muted, #6b675d);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.sp-tab:hover {
+  color: var(--ui-fg, #3a3a3a);
+}
+.sp-tab.active {
+  background: var(--ui-active-bg, #e7effd);
+  color: var(--ui-active-fg, #2f6feb);
+}
+.sp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sp-reset {
+  padding: 3px 9px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ui-fg-muted, #6b675d);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sp-reset:hover {
+  background: var(--ui-hover, #f0eee8);
+  color: var(--ui-fg, #3a3a3a);
+}
+.sp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sp-label {
+  flex: 0 0 40px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ui-fg-muted, #5a564c);
+}
+.sp-step {
+  width: 44px;
+  height: 32px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 8px;
+  background: var(--ui-input-bg, #fff);
+  color: var(--ui-panel-fg, #2b2b2b);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.sp-step:hover {
+  background: var(--ui-hover, #f1f0ec);
+}
+.sp-value {
+  flex: 1;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ui-panel-fg, #2b2b2b);
+  font-variant-numeric: tabular-nums;
+}
+.sp-seg {
+  flex: 1;
+  display: flex;
+  gap: 4px;
+}
+.sp-seg-btn {
+  flex: 1;
+  height: 32px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 8px;
+  background: var(--ui-input-bg, #fff);
+  color: var(--ui-fg, #3a3a3a);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.sp-seg-btn:hover {
+  background: var(--ui-hover, #f1f0ec);
+}
+.sp-seg-btn.active {
+  border-color: var(--ui-active-border, #2f6feb);
+  background: var(--ui-active-bg, #e7effd);
+  color: var(--ui-active-fg, #2f6feb);
+}
+.sp-seg-sm {
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.sp-row-fonts {
+  align-items: center;
+}
+.sp-select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 8px;
+  background: var(--ui-input-bg, #fff);
+  color: var(--ui-fg, #3a3a3a);
+  font-size: 13px;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ui-fg-muted, #999) 50%), linear-gradient(135deg, var(--ui-fg-muted, #999) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+.sp-select:focus {
+  outline: none;
+  border-color: var(--ui-active-border, #2f6feb);
+}
+.sp-select:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.sp-row-themes {
+  align-items: flex-start;
+}
+.sp-themes {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.sp-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 62px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.sp-theme-card:hover {
+  transform: translateY(-1px);
+}
+.sp-theme-card.active {
+  box-shadow: 0 0 0 2px var(--ui-panel, #fff), 0 0 0 4px var(--ui-active-fg, #2f6feb);
+}
+.sp-theme-add {
+  border-style: dashed;
+  border-color: var(--ui-border, #dcdad2);
+  background: transparent;
+  color: var(--ui-fg-muted, #6b675d);
+}
+.sp-theme-add:hover {
+  border-color: var(--ui-active-fg, #2f6feb);
+  color: var(--ui-active-fg, #2f6feb);
+}
+.sp-theme-plus {
+  font-size: 20px;
+  line-height: 1;
+}
+.sp-custom {
+  padding: 10px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sp-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ui-panel-fg, #2b2b2b);
+}
+.sp-custom-close {
+  border: none;
+  background: transparent;
+  color: var(--ui-fg-muted, #6b675d);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.sp-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ui-fg-muted, #6b675d);
+}
+.sp-custom-input {
+  width: 116px;
+  padding: 4px 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 7px;
+  background: var(--ui-input-bg, #fff);
+  color: var(--ui-fg, #3a3a3a);
+  font-size: 12px;
+  text-align: right;
+  outline: none;
+}
+.sp-custom-color {
+  width: 116px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+}
+.sp-custom-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+.sp-custom-btn {
+  padding: 4px 12px;
+  border: 1px solid var(--ui-border, #dcdad2);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ui-fg, #3a3a3a);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sp-custom-btn:hover {
+  background: var(--ui-hover, rgba(0, 0, 0, 0.05));
+}
+.sp-custom-btn.primary {
+  border-color: var(--ui-active-fg, #2f6feb);
+  background: var(--ui-active-fg, #2f6feb);
+  color: #fff;
+}
+.sp-custom-btn.danger {
+  margin-right: auto;
+  border-color: #d9534f;
+  color: #d9534f;
+}
+.sp-custom-btn.danger:hover {
+  background: rgba(217, 83, 79, 0.1);
+}
+.sp-theme-aa {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+}
+.sp-theme-name {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.85;
 }
 .tts-dock {
   position: absolute;
@@ -1456,9 +2346,10 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   padding: 10px 12px 12px;
   border-radius: 14px;
-  background: rgba(232, 232, 230, 0.97);
+  background: var(--ui-panel, rgba(232, 232, 230, 0.97));
   backdrop-filter: blur(12px);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.08);
+  border: 1px solid var(--ui-border, transparent);
+  box-shadow: 0 6px 24px var(--ui-shadow, rgba(0, 0, 0, 0.16)), 0 1px 2px rgba(0, 0, 0, 0.08);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1471,7 +2362,7 @@ onBeforeUnmount(() => {
   min-height: 44px;
   padding: 0 12px;
   border-radius: 10px;
-  background: #fff;
+  background: var(--ui-input-bg, #fff);
   box-sizing: border-box;
 }
 .tts-wave {
@@ -1483,13 +2374,13 @@ onBeforeUnmount(() => {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  background: #f1f1ef;
+  background: var(--ui-hover, #f1f1ef);
 }
 .wave-bar {
   width: 2px;
   height: 14px;
   border-radius: 1px;
-  background: #4b4b4b;
+  background: var(--ui-fg, #4b4b4b);
   transform-origin: center;
 }
 .tts-bar-rate.speaking .wave-bar {
@@ -1534,7 +2425,7 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
   background: transparent;
   cursor: pointer;
-  accent-color: #1a1a1a;
+  accent-color: var(--ui-fg-strong, #1a1a1a);
 }
 .tts-ticks {
   display: flex;
@@ -1542,7 +2433,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   padding: 0 9px;
   font-size: 11px;
-  color: #6d6d6d;
+  color: var(--ui-fg-muted, #6d6d6d);
   font-variant-numeric: tabular-nums;
 }
 .tts-bar-controls {
@@ -1560,7 +2451,7 @@ onBeforeUnmount(() => {
   padding: 0;
   border: none;
   background: transparent;
-  color: #2a2a2a;
+  color: var(--ui-fg, #2a2a2a);
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
@@ -1570,7 +2461,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 .tts-ctl:hover {
-  background: #f0f0ed;
+  background: var(--ui-hover, #f0f0ed);
 }
 .tts-play {
   width: 40px;
@@ -1594,11 +2485,11 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 .tts-voice:hover {
-  background: #f0f0ed;
+  background: var(--ui-hover, #f0f0ed);
 }
 .tts-voice.active {
-  background: #e4eefd;
-  color: #1d6ff2;
+  background: var(--ui-active-bg, #e4eefd);
+  color: var(--ui-active-fg, #1d6ff2);
 }
 .tts-voice-panel {
   display: flex;
@@ -1607,7 +2498,7 @@ onBeforeUnmount(() => {
   max-height: 240px;
   padding: 6px;
   border-radius: 10px;
-  background: #fff;
+  background: var(--ui-input-bg, #fff);
   overflow-y: auto;
 }
 .tts-voice-item {
@@ -1615,18 +2506,18 @@ onBeforeUnmount(() => {
   border: none;
   border-radius: 7px;
   background: transparent;
-  color: #333;
+  color: var(--ui-fg, #333);
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
   white-space: nowrap;
 }
 .tts-voice-item:hover {
-  background: #f2f2ef;
+  background: var(--ui-hover, #f2f2ef);
 }
 .tts-voice-item.active {
-  background: #e4eefd;
-  color: #1d6ff2;
+  background: var(--ui-active-bg, #e4eefd);
+  color: var(--ui-active-fg, #1d6ff2);
 }
 .tts-fab {
   position: absolute;

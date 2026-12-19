@@ -150,9 +150,115 @@ export const readerCss = `
   [data-hreader-hl="now"] { background: rgba(52, 136, 245, 0.35); box-shadow: 0 0 0 2px rgba(52, 136, 245, 0.25); }
 `;
 
-export function readerCssFor(scrolled: boolean): string {
-  if (!scrolled) return readerCss;
-  return `${readerCss}\n  html, body { scrollbar-width: none !important; }\n  ::-webkit-scrollbar { width: 0 !important; height: 0 !important; }`;
+export const READER_FONT_FAMILIES = {
+  sans: "HReader Sans",
+  serif: "HReader Serif",
+  songti: "HReader Songti",
+  heiti: "HReader Heiti",
+  kaiti: "HReader Kaiti",
+  mono: "HReader Mono",
+} as const;
+
+const READER_FONT_FACE_CSS = `
+  @font-face {
+    font-family: "HReader Sans";
+    font-display: swap;
+    src: local("Segoe UI"), local("Microsoft YaHei"), local("PingFang SC"),
+         local("Helvetica Neue"), local("Roboto"), local("Noto Sans"),
+         local("Arial");
+  }
+  @font-face {
+    font-family: "HReader Serif";
+    font-display: swap;
+    src: local("Georgia"), local("Palatino Linotype"), local("Songti SC"),
+         local("SimSun"), local("Noto Serif"), local("Times New Roman");
+  }
+  @font-face {
+    font-family: "HReader Songti";
+    font-display: swap;
+    src: local("SimSun"), local("Songti SC"), local("Songti TC"),
+         local("Noto Serif CJK SC"), local("Noto Serif SC"),
+         local("Source Han Serif SC VF"), local("Source Han Serif SC"),
+         url("https://db.onlinewebfonts.com/t/2ecbfe1d9bfc191c6f15c0ccc23cbd43.woff2") format("woff2"),
+         local("Noto Serif CJK");
+  }
+  @font-face {
+    font-family: "HReader Heiti";
+    font-display: swap;
+    src: local("Microsoft YaHei"), local("PingFang SC"), local("SimHei"),
+         local("Noto Sans CJK SC"), local("Noto Sans SC"),
+         local("Source Han Sans SC VF"), local("Source Han Sans SC"),
+         url("https://db.onlinewebfonts.com/t/a4948b9d43a91468825a5251df1ec58d.woff2") format("woff2"),
+         local("Noto Sans CJK"), local("WenQuanYi Micro Hei");
+  }
+  @font-face {
+    font-family: "HReader Kaiti";
+    font-display: swap;
+    src: local("KaiTi"), local("STKaiti"), local("Kaiti SC"),
+         local("Kai"), local("AR PL UKai"), local("LXGW WenKai GB Screen"),
+         url("https://db.onlinewebfonts.com/t/1ee9941f1b8c128110ca4307dda59917.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "HReader Mono";
+    font-display: swap;
+    src: local("Consolas"), local("Menlo"), local("Cascadia Mono"),
+         local("DejaVu Sans Mono"), local("JetBrains Mono"),
+         local("Noto Sans Mono");
+  }
+`;
+export type ThemeMode = "light" | "dark" | "system";
+export interface ReaderStyle {
+  fontSize: number;
+  fontColor: string;
+  background: string;
+  fontWeight: number;
+  letterSpacing: number;
+  lineHeight: number;
+  paragraphSpacing: number;
+  fontFamily: string;
+  textIndent: number;
+  marginTop: number;
+  marginLeft: number;
+  columns: number;
+  themeMode: ThemeMode;
+}
+
+export const DEFAULT_READER_STYLE: ReaderStyle = {
+  fontSize: 100,
+  fontColor: "#2b2b2b",
+  background: "#fbfaf6",
+  fontWeight: 400,
+  letterSpacing: 0,
+  lineHeight: 1.7,
+  paragraphSpacing: 0.6,
+  fontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
+  textIndent: 2,
+  marginTop: 48,
+  marginLeft: 40,
+  columns: 2,
+  themeMode: "light",
+};
+
+export function readerCssFor(scrolled: boolean, style?: ReaderStyle): string {
+  const s = style ?? DEFAULT_READER_STYLE;
+  const pct = (v: number) => `${Math.max(50, Math.min(300, v))}%`;
+  const styleCss = `
+
+  html { background: ${s.background} !important; color-scheme: light only; }
+  body { background: ${s.background} !important; color: ${s.fontColor} !important; font-weight: ${s.fontWeight}; background-image: none !important; }
+  body * { color: inherit; }
+  p, li, blockquote, dd { line-height: ${s.lineHeight}; }
+  html, body { font-size: ${pct(s.fontSize)} !important; letter-spacing: ${s.letterSpacing}px !important; }
+  body, body * { font-family: ${s.fontFamily} !important; }
+  p, blockquote, dd { margin-block-end: ${s.paragraphSpacing}em !important; }
+  p { text-indent: ${s.textIndent}em !important; }
+
+  a:link { color: ${s.fontColor}; text-decoration: underline; opacity: 0.85; }
+`;
+  const scrollCss = scrolled
+    ? "\n  html, body { scrollbar-width: none !important; }\n  ::-webkit-scrollbar { width: 0 !important; height: 0 !important; }"
+    : "";
+  return `${READER_FONT_FACE_CSS}\n${readerCss}\n${styleCss}${scrollCss}`;
 }
 
 const SCROLLBAR_CLIP_CSS = `
@@ -168,6 +274,13 @@ export function clipRendererScrollbars(el: HTMLElement | null | undefined) {
   style.setAttribute("data-hreader-scrollbar", "");
   style.textContent = SCROLLBAR_CLIP_CSS;
   root.appendChild(style);
+}
+
+export function applyRendererTheme(el: HTMLElement | null | undefined, background: string) {
+  if (!el) return;
+  el.style.setProperty("--hreader-page-bg", background);
+  const host = el.closest(".view-host") as HTMLElement | null;
+  (host ?? el).style.setProperty("--hreader-page-bg", background);
 }
 
 export function destroyView(view: HTMLElement | null) {

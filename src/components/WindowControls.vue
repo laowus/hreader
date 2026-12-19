@@ -127,12 +127,13 @@ const close = () => {
   border: none;
   border-radius: 7px;
   background: transparent;
-  color: #444;
+  color: var(--ui-fg, #444);
   cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .wc-btn:hover {
-  background: #e9edf3;
+  background: var(--ui-hover, #e9edf3);
 }
 
 .wc-btn.close {

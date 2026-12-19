@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use tauri::ipc::Response;
 use tauri::{Manager, State};
 
+mod fonts;
 mod tts;
 
 struct OpenedFile(Mutex<HashMap<String, Vec<u8>>>);
@@ -49,6 +50,7 @@ pub fn run() {
             open_epub,
             read_opened_file,
             release_opened_file,
+            fonts::list_system_fonts,
             tts::tts_speak,
             tts::tts_cancel,
             tts::tts_available,
