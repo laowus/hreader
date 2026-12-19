@@ -116,9 +116,9 @@ const footerVisible = ref(false);
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 let footerHideTimer: ReturnType<typeof setTimeout> | null = null;
 
-const HOT_ZONE = 42;
+const HOT_ZONE = 66;
 const TOOL_ZONE = 220;
-const FOOTER_HOT_ZONE = 40;
+const FOOTER_HOT_ZONE = 66;
 
 function showFooter() {
   if (footerHideTimer) {
@@ -596,7 +596,7 @@ onBeforeUnmount(() => {
               @mousedown="startDragging"
               @dblclick="onToolbarDoubleClick"
             >
-              <BookOpen :size="15" />
+              <BookOpen :size="22" />
             </div>
             <button
               class="tb"
@@ -606,7 +606,7 @@ onBeforeUnmount(() => {
               :aria-label="showSidebar ? '隐藏目录' : '显示目录'"
               @click="showSidebar = !showSidebar"
             >
-              <ListTree :size="16" />
+              <ListTree :size="23" />
             </button>
             <button
               class="tb"
@@ -616,7 +616,7 @@ onBeforeUnmount(() => {
               aria-label="切换阅读模式"
               @click="setScrollMode(!scrollMode)"
             >
-              <ScrollText :size="16" />
+              <ScrollText :size="23" />
             </button>
             <button
               class="tb"
@@ -625,7 +625,7 @@ onBeforeUnmount(() => {
               aria-label="复制所选 CFI"
               @click="onCopyCfi"
             >
-              <Copy :size="16" />
+              <Copy :size="23" />
             </button>
           </div>
           <div class="tb-center">
@@ -646,6 +646,12 @@ onBeforeUnmount(() => {
         <div v-if="loading" class="placeholder"><p>正在加载书籍…</p></div>
         <div ref="host" class="view-host" />
 
+        <div
+          v-if="viewRef"
+          class="page-indicator"
+          :class="{ hidden: footerVisible }"
+        >{{ pageText || percentLabel || "0.0%" }}</div>
+
         <transition name="tts-slide">
           <div v-if="ttsReminder && viewRef" class="tts-reminder">
             <span class="tts-reminder-text" :title="ttsReminderText">
@@ -660,13 +666,11 @@ onBeforeUnmount(() => {
               aria-label="回到朗读位置"
               @click="resumeSpeak"
             >
-              <RotateCcw :size="15" />
+              <RotateCcw :size="22" />
               <span class="tb-text">回到朗读位置</span>
             </button>
           </div>
         </transition>
-
-        <div v-if="viewRef" class="page-indicator">{{ pageText || percentLabel || "0.0%" }}</div>
 
         <div
           v-if="viewRef"
@@ -674,7 +678,7 @@ onBeforeUnmount(() => {
           class="reader-footer"
           :class="{ visible: footerVisible }"
         >
-          <div class="footer-controls">
+          <div class="footer-left">
             <button
               class="tb"
               title="上一章"
@@ -682,7 +686,7 @@ onBeforeUnmount(() => {
               :disabled="!viewRef || !hasPrevSection()"
               @click="goToSection(-1)"
             >
-              <ChevronsLeft :size="16" />
+              <ChevronsLeft :size="23" />
             </button>
             <button
               class="tb"
@@ -691,8 +695,11 @@ onBeforeUnmount(() => {
               :disabled="!viewRef"
               @click="turnPage(false)"
             >
-              <ChevronLeft :size="16" />
+              <ChevronLeft :size="23" />
             </button>
+          </div>
+          <div class="footer-center">
+            <span class="page-text">{{ pageText || percentLabel || "0.0%" }}</span>
             <input
               class="progress"
               type="range"
@@ -701,7 +708,8 @@ onBeforeUnmount(() => {
               :value="Math.round(progress * 1000)"
               @input="onSeek"
             />
-            <span class="percent">{{ pageText || percentLabel || "0.0%" }}</span>
+          </div>
+          <div class="footer-right">
             <button
               class="tb"
               title="下一页"
@@ -709,7 +717,7 @@ onBeforeUnmount(() => {
               :disabled="!viewRef"
               @click="turnPage(true)"
             >
-              <ChevronRight :size="16" />
+              <ChevronRight :size="23" />
             </button>
             <button
               class="tb"
@@ -718,9 +726,8 @@ onBeforeUnmount(() => {
               :disabled="!viewRef || !hasNextSection()"
               @click="goToSection(1)"
             >
-              <ChevronsRight :size="16" />
+              <ChevronsRight :size="23" />
             </button>
-            <span class="footer-sep" />
             <button
               class="tb"
               :class="{ active: ttsSpeaking }"
@@ -729,9 +736,10 @@ onBeforeUnmount(() => {
               :disabled="!viewRef"
               @click="onTtsToggle"
             >
-              <Pause v-if="ttsSpeaking" :size="16" />
-              <Headphones v-else :size="16" />
+              <Pause v-if="ttsSpeaking" :size="23" />
+              <Headphones v-else :size="23" />
             </button>
+            <span class="footer-sep" />
           </div>
         </div>
 
@@ -888,8 +896,8 @@ onBeforeUnmount(() => {
   left: 12px;
   z-index: 780;
   max-width: 44%;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 16px;
+  font-weight: 700;
   color: #6f6f6f;
   white-space: nowrap;
   overflow: hidden;
@@ -905,7 +913,7 @@ onBeforeUnmount(() => {
 }
 .topbar-title {
   max-width: 100%;
-  font-size: 16px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: 0.01em;
   color: #2b2b2b;
@@ -930,10 +938,10 @@ onBeforeUnmount(() => {
   right: 0;
   z-index: 900;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
   align-items: center;
   gap: 12px;
-  height: 42px;
+  height: 52px;
   box-sizing: border-box;
   padding: 0 10px;
   background: transparent;
@@ -964,7 +972,7 @@ onBeforeUnmount(() => {
 }
 .tb-center {
   grid-column: 2;
-  justify-self: center;
+  justify-self: stretch;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -981,10 +989,10 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 8px;
-  font-size: 13px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 16px;
   font-weight: 600;
   color: #3a3a3a;
   cursor: grab;
@@ -996,13 +1004,14 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 28px;
+  width: 42px;
+  height: 40px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
-  color: #4a4a4a;
+  color: #3a3a3a;
+  font-weight: 700;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
 }
@@ -1020,6 +1029,17 @@ onBeforeUnmount(() => {
 }
 .tb.active:hover:not(:disabled) {
   background: #dce7fc;
+}
+.progress {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  background: transparent;
+  cursor: pointer;
+  accent-color: #1a1a1a;
 }
 .btn {
   padding: 6px 12px;
@@ -1232,7 +1252,6 @@ onBeforeUnmount(() => {
   color: #a8a294;
 }
 .viewer {
-  --footer-h: 52px;
   flex: 1;
   position: relative;
   min-width: 0;
@@ -1245,7 +1264,7 @@ onBeforeUnmount(() => {
   flex: 1;
   position: relative;
   min-height: 0;
-  padding-top: 42px;
+  padding-top: 0;
   box-sizing: border-box;
   background: #fbfaf6;
 }
@@ -1270,61 +1289,89 @@ onBeforeUnmount(() => {
   color: #333;
 }
 .reader-footer {
-  --footer-h: 52px;
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 700;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 14px;
-  border-top: 1px solid #e2e0d8;
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(6px);
-  box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.06);
-  transform: translateY(100%);
-  opacity: 0;
+  z-index: 900;
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 12px;
+  height: 42px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  background: transparent;
+  border-top: none;
   pointer-events: none;
-  transition: transform 0.2s ease, opacity 0.2s ease;
+  opacity: 0;
+  transform: translateY(100%);
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 .reader-footer.visible {
   transform: translateY(0);
   opacity: 1;
+  pointer-events: none;
+}
+.reader-footer.visible .footer-left,
+.reader-footer.visible .footer-center,
+.reader-footer.visible .footer-right {
   pointer-events: auto;
 }
-.page-indicator {
-  position: absolute;
-  right: 14px;
-  bottom: 8px;
-  z-index: 20;
-  font-size: 12px;
-  color: #666;
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-  user-select: none;
-}
-.footer-controls {
+.footer-left {
+  grid-column: 1;
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
-.percent {
+.footer-center {
+  grid-column: 2;
+  justify-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.footer-right {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.page-indicator {
+  position: absolute;
+  right: 40px;
+  bottom: 8px;
+  z-index: 20;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(251, 250, 246, 0.85);
+  font-size: 14px;
+  font-weight: 700;
+  color: #333;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.2s ease;
+}
+.page-indicator.hidden {
+  opacity: 0;
+}
+.page-text {
   flex: 0 0 auto;
-  min-width: 66px;
-  font-size: 12px;
-  color: #555;
+  min-width: 64px;
+  padding: 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #3a3a3a;
   text-align: center;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-.progress {
-  display: block;
-  flex: 1;
-  min-width: 0;
-  box-sizing: border-box;
-  margin: 0;
 }
 .error-toast {
   position: fixed;
@@ -1347,7 +1394,7 @@ onBeforeUnmount(() => {
 }
 .footer-sep {
   width: 1px;
-  height: 18px;
+  height: 22px;
   background: #e2e0d8;
   margin: 0 4px;
 }
@@ -1388,19 +1435,21 @@ onBeforeUnmount(() => {
   border-color: #bfd8c1;
   background: #fff;
   color: #2f7a3f;
+  font-weight: 700;
   white-space: nowrap;
 }
 .tb-back:hover:not(:disabled) {
   background: #e2f1e3;
 }
 .tb-text {
-  font-size: 12px;
+  font-size: 14px;
+  font-weight: 700;
   line-height: 1;
 }
 .tts-dock {
   position: absolute;
   right: 16px;
-  bottom: 28px;
+  bottom: 105px;
   z-index: 870;
   width: 340px;
   max-width: calc(100% - 32px);
@@ -1581,8 +1630,8 @@ onBeforeUnmount(() => {
 }
 .tts-fab {
   position: absolute;
-  right: 16px;
-  bottom: 32px;
+  right: 20px;
+  bottom: 50px;
   z-index: 880;
   display: inline-flex;
   align-items: center;
